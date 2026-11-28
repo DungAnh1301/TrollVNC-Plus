@@ -528,6 +528,7 @@
 	<true/>
 	<key>keychain-access-groups</key>
 	<array>
+		<string>com.fakeremote.app</string>
 		<string>com.82flex.TrollVNCApp</string>
 		<string>GXZ23M5TP2.com.82flex.TrollVNCApp</string>
 	</array>

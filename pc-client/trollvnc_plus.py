@@ -299,7 +299,7 @@ class DropZone(QFrame):
 class TrollVNCPlusWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("TrollVNC-Plus — Điều khiển iPhone & Truyền Ảnh/Video/File")
+        self.setWindowTitle("fakeRemote — Điều khiển iPhone & Truyền Ảnh/Video/File")
         self.resize(1260, 780)
         self.setAcceptDrops(True)
         self.worker: QThread | None = None

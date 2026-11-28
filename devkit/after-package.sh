@@ -10,8 +10,8 @@ cd "$(dirname "$0")"/.. || exit 1
 cd "$THEOS_STAGING_DIR"
 
 mv Applications Payload
-zip -yqr TrollVNC.tipa Payload
+zip -yqr fakeRemote.tipa Payload
 mv Payload Applications
 
 cd -
-mv "$THEOS_STAGING_DIR"/TrollVNC.tipa packages/TrollVNC_"$PACKAGE_VERSION".tipa
+mv "$THEOS_STAGING_DIR"/fakeRemote.tipa packages/fakeRemote_"$PACKAGE_VERSION".tipa
