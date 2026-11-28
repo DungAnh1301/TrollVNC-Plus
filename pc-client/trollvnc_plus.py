@@ -1,10 +1,17 @@
 import os
 import sys
 import json
+import time
+import struct
+import socket
 import shutil
+import plistlib
 import tempfile
+import threading
 import subprocess
+import http.client
 import urllib.parse
+import concurrent.futures
 from pathlib import Path
 
 import requests
@@ -60,64 +67,190 @@ def find_tightvnc() -> str | None:
     return shutil.which("tvnviewer")
 
 
-def format_bytes(num: int) -> str:
+def format_bytes(num: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if num < 1024:
-            return f"{num:.1f} {unit}" if unit != "B" else f"{num} B"
+            return f"{num:.1f} {unit}" if unit != "B" else f"{int(num)} B"
         num /= 1024.0
     return f"{num:.1f} TB"
 
 
-class StreamingFileReader:
-    """File-like wrapper that reports upload progress in chunks."""
+# ---------------------------------------------------------------------------
+# Direct USB (usbmuxd) support — zero external dependencies
+# ---------------------------------------------------------------------------
 
-    def __init__(self, file_path: str, progress_cb):
-        self._fp = open(file_path, "rb")
-        self._total = os.path.getsize(file_path)
-        self._sent = 0
-        self._cb = progress_cb
+def _usbmux_rpc(payload_dict: dict, timeout: float = 3.0) -> tuple[socket.socket, dict]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    s.connect(("127.0.0.1", 27015))
+    payload = plistlib.dumps(payload_dict)
+    s.sendall(struct.pack("<IIII", 16 + len(payload), 1, 8, 1) + payload)
+    rhdr = b""
+    while len(rhdr) < 16:
+        chunk = s.recv(16 - len(rhdr))
+        if not chunk:
+            s.close()
+            raise ConnectionError("usbmuxd closed")
+        rhdr += chunk
+    rlen, _, _, _ = struct.unpack("<IIII", rhdr)
+    body = b""
+    while len(body) < rlen - 16:
+        chunk = s.recv(rlen - 16 - len(body))
+        if not chunk:
+            break
+        body += chunk
+    return s, plistlib.loads(body)
 
-    def __len__(self):
-        return self._total
 
-    def read(self, size: int = 65536) -> bytes:
-        chunk = self._fp.read(size)
-        if chunk:
-            self._sent += len(chunk)
-            if self._total > 0:
-                self._cb(self._sent, self._total)
-        return chunk
+def usbmux_list_usb_devices() -> list[dict]:
+    try:
+        s, resp = _usbmux_rpc(
+            {"MessageType": "ListDevices", "ClientVersionString": "fakeRemote", "ProgName": "fakeRemote"},
+            timeout=2.0,
+        )
+        s.close()
+        out = []
+        for dev in resp.get("DeviceList", []):
+            props = dev.get("Properties", {})
+            if props.get("ConnectionType") == "USB":
+                out.append(
+                    {
+                        "device_id": dev.get("DeviceID", props.get("DeviceID")),
+                        "udid": props.get("SerialNumber") or props.get("UDID") or str(dev.get("DeviceID")),
+                    }
+                )
+        return out
+    except Exception:
+        return []
+
+
+def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0) -> socket.socket:
+    s, resp = _usbmux_rpc(
+        {
+            "MessageType": "Connect",
+            "DeviceID": device_id,
+            "PortNumber": socket.htons(remote_port),
+            "ClientVersionString": "fakeRemote",
+            "ProgName": "fakeRemote",
+        },
+        timeout=timeout,
+    )
+    if resp.get("Number", -1) != 0:
+        s.close()
+        raise ConnectionRefusedError(f"usbmuxd connect port {remote_port} failed: {resp}")
+    s.settimeout(None)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+    except OSError:
+        pass
+    return s
+
+
+class USBPortForwarder:
+    """Forwards a local 127.0.0.1:<local_port> TCP listener directly to iPhone via USB usbmuxd."""
+
+    def __init__(self, device_id: int, remote_port: int):
+        self.device_id = device_id
+        self.remote_port = remote_port
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self.local_port: int = self._srv.getsockname()[1]
+        self._srv.listen(32)
+        self._srv.settimeout(1.0)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _pipe(self, src: socket.socket, dst: socket.socket):
+        buf = bytearray(262144)
+        view = memoryview(buf)
+        try:
+            while not self._stop.is_set():
+                n = src.recv_into(view)
+                if n <= 0:
+                    break
+                dst.sendall(view[:n])
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def _handle_client(self, cfd: socket.socket):
+        cfd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            cfd.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+            cfd.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+        except OSError:
+            pass
+        try:
+            ufd = usbmux_connect_device(self.device_id, self.remote_port)
+        except Exception:
+            cfd.close()
+            return
+        t1 = threading.Thread(target=self._pipe, args=(cfd, ufd), daemon=True)
+        t2 = threading.Thread(target=self._pipe, args=(ufd, cfd), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        cfd.close()
+        ufd.close()
+
+    def _accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                cfd, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(cfd,), daemon=True).start()
 
     def close(self):
-        self._fp.close()
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
 
+
+# ---------------------------------------------------------------------------
+# Workers
+# ---------------------------------------------------------------------------
 
 class UploadWorker(QThread):
     log_signal = Signal(str)
     progress_signal = Signal(int)
-    done_signal = Signal(int, int)  # success_count, fail_count
+    done_signal = Signal(int, int)
 
     def __init__(
         self,
-        base_url: str,
+        host: str,
+        port: int,
         file_paths: list[str],
         target: str,
         album: str,
         auto_convert_video: bool,
+        via_usb: bool = False,
     ):
         super().__init__()
-        self.base_url = base_url.rstrip("/")
+        self.host = host
+        self.port = port
         self.file_paths = file_paths
         self.target = target
         self.album = album.strip()
         self.auto_convert_video = auto_convert_video
+        self.via_usb = via_usb
 
     def _maybe_convert_video(self, path: str) -> tuple[str, bool]:
-        """Returns (upload_path, is_temp_file)."""
         ext = Path(path).suffix.lower()
-        want_photos = self.target == "photos" or (
-            self.target == "auto" and (ext in CONVERTIBLE_VIDEO_EXTS)
-        )
+        want_photos = self.target == "photos" or (self.target == "auto" and (ext in CONVERTIBLE_VIDEO_EXTS))
         if not (want_photos and self.auto_convert_video and ext in CONVERTIBLE_VIDEO_EXTS):
             return path, False
 
@@ -127,97 +260,107 @@ class UploadWorker(QThread):
             return path, False
 
         stem = Path(path).stem
-        tmp_out = os.path.join(tempfile.gettempdir(), f"trollvnc_conv_{stem}.mp4")
-        self.log_signal.emit(f"[FFmpeg] Đang chuyển {Path(path).name} -> MP4 (H.264/AAC) cho iOS Photos...")
+        tmp_out = os.path.join(tempfile.gettempdir(), f"fakeremote_conv_{stem}.mp4")
+        self.log_signal.emit(f"[FFmpeg] Đang chuyển {Path(path).name} -> MP4 (H.264/AAC)...")
         cmd = [
-            ffmpeg,
-            "-y",
-            "-i",
-            path,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "22",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
+            ffmpeg, "-y", "-i", path,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
             tmp_out,
         ]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
         if res.returncode == 0 and os.path.isfile(tmp_out):
-            self.log_signal.emit(f"[FFmpeg] Chuyển đổi xong: {format_bytes(os.path.getsize(tmp_out))}")
+            self.log_signal.emit(f"[FFmpeg] Xong: {format_bytes(os.path.getsize(tmp_out))}")
             return tmp_out, True
-        else:
-            self.log_signal.emit(f"[FFmpeg] Lỗi chuyển đổi (mã {res.returncode}), gửi file gốc.")
-            return path, False
+        self.log_signal.emit(f"[FFmpeg] Lỗi chuyển đổi (mã {res.returncode}), gửi file gốc.")
+        return path, False
+
+    def _stream_upload(self, upload_path: str, filename: str) -> tuple[int, dict, float]:
+        params = {"filename": filename, "target": self.target}
+        if self.album:
+            params["album"] = self.album
+        req_path = f"/api/upload?{urllib.parse.urlencode(params)}"
+        file_size = os.path.getsize(upload_path)
+
+        t0 = time.perf_counter()
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=600)
+        conn.connect()
+        try:
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+        except OSError:
+            pass
+
+        conn.putrequest("POST", req_path)
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.putheader("Content-Length", str(file_size))
+        conn.putheader("Connection", "close")
+        conn.endheaders()
+
+        sent = 0
+        chunk_size = 512 * 1024  # 512 KB chunks for maximum USB/LAN throughput
+        last_pct = -1
+        with open(upload_path, "rb") as fp:
+            while True:
+                data = fp.read(chunk_size)
+                if not data:
+                    break
+                conn.send(data)
+                sent += len(data)
+                if file_size > 0:
+                    pct = int(sent * 100 / file_size)
+                    if pct != last_pct:
+                        last_pct = pct
+                        self.progress_signal.emit(pct)
+
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "ignore")
+        status = resp.status
+        conn.close()
+        elapsed = max(time.perf_counter() - t0, 0.001)
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {"ok": False, "error": raw[:300]}
+        return status, parsed, (file_size / elapsed)
 
     def run(self):
         ok_count = 0
         fail_count = 0
         total_files = len(self.file_paths)
+        mode_tag = "USB" if self.via_usb else "Wi-Fi"
 
         for idx, orig_path in enumerate(self.file_paths, start=1):
             if not os.path.isfile(orig_path):
                 continue
 
             upload_path, is_temp = self._maybe_convert_video(orig_path)
-            filename = Path(upload_path).name
-            if is_temp:
-                filename = Path(orig_path).stem + ".mp4"
-
-            params = {"filename": filename, "target": self.target}
-            if self.album:
-                params["album"] = self.album
-
-            url = f"{self.base_url}/api/upload?{urllib.parse.urlencode(params)}"
+            filename = Path(orig_path).stem + ".mp4" if is_temp else Path(upload_path).name
             file_size = os.path.getsize(upload_path)
-            self.log_signal.emit(f"[{idx}/{total_files}] Đang gửi {filename} ({format_bytes(file_size)})...")
+            self.log_signal.emit(
+                f"[{idx}/{total_files}] [{mode_tag}] Đang gửi {filename} ({format_bytes(file_size)})..."
+            )
             self.progress_signal.emit(0)
 
-            reader = StreamingFileReader(
-                upload_path,
-                lambda sent, total: self.progress_signal.emit(int(sent * 100 / total)),
-            )
             try:
-                resp = requests.post(
-                    url,
-                    data=reader,
-                    headers={
-                        "Content-Type": "application/octet-stream",
-                        "Content-Length": str(file_size),
-                    },
-                    timeout=(10, 600),
-                )
-                try:
-                    data = resp.json()
-                except Exception:
-                    data = {"ok": False, "error": resp.text[:300]}
-
-                if resp.status_code == 200 and data.get("ok"):
+                status, data, bps = self._stream_upload(upload_path, filename)
+                speed_str = f"{bps / (1024 * 1024):.1f} MB/s"
+                if status == 200 and data.get("ok"):
                     ok_count += 1
-                    dest = data.get("savedTo", "")
-                    if dest == "photos":
+                    if data.get("savedTo") == "photos":
                         alb = data.get("album") or "Gần đây (Recents)"
                         self.log_signal.emit(
-                            f"  -> THÀNH CÔNG: Đã lưu vào Ảnh ({data.get('mediaType', 'media')}) | Album: {alb}"
+                            f"  -> XONG ({speed_str}): Đã lưu vào Ảnh ({data.get('mediaType', 'media')}) | Album: {alb}"
                         )
                     else:
-                        self.log_signal.emit(f"  -> THÀNH CÔNG: Đã lưu vào Tệp ({data.get('path', '')})")
+                        self.log_signal.emit(f"  -> XONG ({speed_str}): Đã lưu vào Tệp ({data.get('path', '')})")
                 else:
                     fail_count += 1
-                    self.log_signal.emit(f"  -> LỖI ({resp.status_code}): {data.get('error', 'Unknown error')}")
+                    self.log_signal.emit(f"  -> LỖI ({status}): {data.get('error', 'Unknown error')}")
             except Exception as e:
                 fail_count += 1
                 self.log_signal.emit(f"  -> LỖI kết nối: {e}")
             finally:
-                reader.close()
                 if is_temp and os.path.exists(upload_path):
                     try:
                         os.remove(upload_path)
@@ -226,6 +369,112 @@ class UploadWorker(QThread):
 
         self.progress_signal.emit(100 if ok_count > 0 else 0)
         self.done_signal.emit(ok_count, fail_count)
+
+
+class ScanDevicesWorker(QThread):
+    found_signal = Signal(list)
+    log_signal = Signal(str)
+
+    def __init__(self, vnc_port: int = 5901, media_port: int = 5910):
+        super().__init__()
+        self.vnc_port = vnc_port
+        self.media_port = media_port
+
+    def _get_local_prefix(self) -> str:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            local_ip = s.getsockname()[0]
+        except Exception:
+            local_ip = "192.168.1.1"
+        finally:
+            s.close()
+        return ".".join(local_ip.split(".")[:3])
+
+    def run(self):
+        devices = []
+
+        # 1. USB devices via usbmuxd (fastest!)
+        usb_devs = usbmux_list_usb_devices()
+        for u in usb_devs:
+            dev_id = u["device_id"]
+            udid = u["udid"]
+            short_udid = udid[:13] + "..." if len(udid) > 16 else udid
+            has_vnc = False
+            has_media = False
+            for port, flag in ((self.vnc_port, "vnc"), (self.media_port, "media")):
+                try:
+                    s = usbmux_connect_device(dev_id, port, timeout=1.5)
+                    s.close()
+                    if flag == "vnc":
+                        has_vnc = True
+                    else:
+                        has_media = True
+                except Exception:
+                    pass
+            if has_vnc or has_media:
+                tag = "fakeRemote (Cáp USB siêu nhanh)" if has_media else "Chỉ có VNC (USB)"
+                devices.append(
+                    {
+                        "mode": "usb",
+                        "device_id": dev_id,
+                        "udid": udid,
+                        "ip": "127.0.0.1",
+                        "vnc": has_vnc,
+                        "media": has_media,
+                        "label": f"[USB] {short_udid}  —  {tag}",
+                    }
+                )
+
+        # 2. Wi-Fi / LAN devices
+        prefix = self._get_local_prefix()
+        self.log_signal.emit(f"[Quét] Đã quét USB ({len(usb_devs)} thiết bị), đang quét LAN {prefix}.1-254...")
+
+        def probe(args):
+            ip, port = args
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.35)
+            try:
+                if sock.connect_ex((ip, port)) == 0:
+                    return (ip, port)
+            finally:
+                sock.close()
+            return None
+
+        targets = [(f"{prefix}.{i}", p) for i in range(1, 255) for p in (self.vnc_port, self.media_port)]
+        by_ip: dict[str, dict] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
+            for res in ex.map(probe, targets):
+                if not res:
+                    continue
+                ip, port = res
+                info = by_ip.setdefault(ip, {"ip": ip, "vnc": False, "media": False})
+                if port == self.vnc_port:
+                    info["vnc"] = True
+                if port == self.media_port:
+                    info["media"] = True
+
+        for ip in sorted(by_ip.keys(), key=lambda x: [int(p) for p in x.split(".")]):
+            info = by_ip[ip]
+            if info["vnc"] and info["media"]:
+                tag = "fakeRemote (Wi-Fi)"
+            elif info["media"]:
+                tag = "Chỉ có Media (Wi-Fi)"
+            else:
+                tag = "Chỉ có VNC (chưa bật fakeRemote 5910)"
+            devices.append(
+                {
+                    "mode": "wifi",
+                    "device_id": None,
+                    "udid": None,
+                    "ip": ip,
+                    "vnc": info["vnc"],
+                    "media": info["media"],
+                    "label": f"[Wi-Fi] {ip}  —  {tag}",
+                }
+            )
+
+        self.found_signal.emit(devices)
 
 
 class DownloadWorker(QThread):
@@ -241,19 +490,22 @@ class DownloadWorker(QThread):
     def run(self):
         try:
             self.log_signal.emit(f"Đang tải về: {self.dest_path}...")
+            t0 = time.perf_counter()
             with requests.get(self.url, stream=True, timeout=(10, 600)) as r:
                 r.raise_for_status()
                 total = int(r.headers.get("Content-Length", "0"))
                 got = 0
                 with open(self.dest_path, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=65536):
+                    for chunk in r.iter_content(chunk_size=262144):
                         if chunk:
                             f.write(chunk)
                             got += len(chunk)
                             if total > 0:
                                 self.progress_signal.emit(int(got * 100 / total))
+            elapsed = max(time.perf_counter() - t0, 0.001)
+            speed = got / elapsed / (1024 * 1024)
             self.progress_signal.emit(100)
-            self.done_signal.emit(True, self.dest_path)
+            self.done_signal.emit(True, f"{self.dest_path} ({speed:.1f} MB/s)")
         except Exception as e:
             self.done_signal.emit(False, str(e))
 
@@ -269,7 +521,7 @@ class DropZone(QFrame):
         layout = QVBoxLayout(self)
         self.label = QLabel(
             "Kéo & thả Ảnh / Video / File vào đây\n"
-            "(Hỗ trợ nhiều file cùng lúc — Ảnh & Video tự động vào Album Ảnh trên iPhone)"
+            "(Ưu tiên truyền thẳng qua Cáp USB siêu tốc — Ảnh & Video tự vào Album Ảnh iPhone)"
         )
         self.label.setAlignment(Qt.AlignCenter)
         self.label.setStyleSheet("color: #c9d1d9; font-size: 13px; border: none;")
@@ -299,13 +551,44 @@ class DropZone(QFrame):
 class TrollVNCPlusWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("fakeRemote — Điều khiển iPhone & Truyền Ảnh/Video/File")
-        self.resize(1260, 780)
+        self.setWindowTitle("fakeRemote — Điều khiển iPhone & Truyền Ảnh/Video/File (USB + Wi-Fi)")
+        self.resize(1280, 780)
         self.setAcceptDrops(True)
         self.worker: QThread | None = None
+        self.scan_worker: ScanDevicesWorker | None = None
+        self.usb_forwarders: dict[str, USBPortForwarder] = {}
+        self.active_usb_device_id: int | None = None
 
         self._apply_dark_theme()
         self._build_ui()
+        self.scan_devices()
+
+    def closeEvent(self, event):
+        self._clear_usb_forwarders()
+        super().closeEvent(event)
+
+    def _clear_usb_forwarders(self):
+        for fw in self.usb_forwarders.values():
+            fw.close()
+        self.usb_forwarders.clear()
+        self.active_usb_device_id = None
+
+    def _ensure_usb_forwarders(self, device_id: int):
+        if self.active_usb_device_id == device_id and "media" in self.usb_forwarders:
+            return
+        self._clear_usb_forwarders()
+        vnc_p = int(self.vnc_port_edit.text().strip() or "5901")
+        media_p = int(self.media_port_edit.text().strip() or "5910")
+        http_p = int(self.http_port_edit.text().strip() or "5801")
+        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, vnc_p)
+        self.usb_forwarders["media"] = USBPortForwarder(device_id, media_p)
+        self.usb_forwarders["http"] = USBPortForwarder(device_id, http_p)
+        self.active_usb_device_id = device_id
+        self.log(
+            f"[USB Tunnel] Đã mở cầu nối cáp USB trực tiếp: "
+            f"VNC->127.0.0.1:{self.usb_forwarders['vnc'].local_port}, "
+            f"Media->127.0.0.1:{self.usb_forwarders['media'].local_port}"
+        )
 
     def _apply_dark_theme(self):
         self.setStyleSheet("""
@@ -393,32 +676,39 @@ class TrollVNCPlusWindow(QMainWindow):
 
         # --- Top Bar ---
         bar = QHBoxLayout()
-        bar.addWidget(QLabel("IP iPhone:"))
-        self.ip_edit = QLineEdit("192.168.1.100")
-        self.ip_edit.setFixedWidth(135)
-        bar.addWidget(self.ip_edit)
+        bar.addWidget(QLabel("iPhone:"))
+        self.ip_combo = QComboBox()
+        self.ip_combo.setEditable(True)
+        self.ip_combo.setMinimumWidth(300)
+        self.ip_combo.setPlaceholderText("Đang quét USB & Wi-Fi...")
+        self.ip_combo.activated.connect(self._on_device_selected)
+        bar.addWidget(self.ip_combo)
+
+        self.scan_btn = QPushButton("Quét USB / LAN")
+        self.scan_btn.clicked.connect(self.scan_devices)
+        bar.addWidget(self.scan_btn)
 
         bar.addWidget(QLabel("VNC:"))
         self.vnc_port_edit = QLineEdit("5901")
-        self.vnc_port_edit.setFixedWidth(60)
+        self.vnc_port_edit.setFixedWidth(52)
         bar.addWidget(self.vnc_port_edit)
 
         bar.addWidget(QLabel("Media:"))
         self.media_port_edit = QLineEdit("5910")
-        self.media_port_edit.setFixedWidth(60)
+        self.media_port_edit.setFixedWidth(52)
         bar.addWidget(self.media_port_edit)
 
-        bar.addWidget(QLabel("noVNC HTTP:"))
+        bar.addWidget(QLabel("noVNC:"))
         self.http_port_edit = QLineEdit("5801")
-        self.http_port_edit.setFixedWidth(60)
+        self.http_port_edit.setFixedWidth(52)
         bar.addWidget(self.http_port_edit)
 
-        self.ping_btn = QPushButton("Kết nối & Tải dữ liệu")
+        self.ping_btn = QPushButton("Kết nối")
         self.ping_btn.setObjectName("PrimaryBtn")
         self.ping_btn.clicked.connect(self.connect_and_refresh)
         bar.addWidget(self.ping_btn)
 
-        self.tightvnc_btn = QPushButton("Mở TightVNC Viewer")
+        self.tightvnc_btn = QPushButton("Mở TightVNC")
         self.tightvnc_btn.setObjectName("AccentBtn")
         self.tightvnc_btn.clicked.connect(self.open_tightvnc)
         bar.addWidget(self.tightvnc_btn)
@@ -428,7 +718,7 @@ class TrollVNCPlusWindow(QMainWindow):
         bar.addWidget(self.novnc_btn)
 
         bar.addStretch()
-        self.status_lbl = QLabel("Chưa kết nối")
+        self.status_lbl = QLabel("Đang quét...")
         self.status_lbl.setStyleSheet("color: #f0883e; font-weight: 600;")
         bar.addWidget(self.status_lbl)
         root.addLayout(bar)
@@ -436,7 +726,6 @@ class TrollVNCPlusWindow(QMainWindow):
         # --- Main Splitter ---
         splitter = QSplitter(Qt.Horizontal)
 
-        # Left: Embedded WebView (noVNC)
         left_panel = QWidget()
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 0, 0)
@@ -447,28 +736,25 @@ class TrollVNCPlusWindow(QMainWindow):
             <html><body style="background:#0d1117;color:#8b949e;font-family:'Segoe UI',sans-serif;
             display:flex;align-items:center;justify-content:center;height:95vh;margin:0;text-align:center;">
             <div>
-                <h2 style="color:#e6edf3;margin-bottom:8px;">Màn hình điều khiển iPhone</h2>
-                <p>1. Bấm <b>Mở TightVNC Viewer</b> để điều khiển siêu mượt bằng TightVNC gốc.<br/>
-                2. Hoặc bật HTTP Port (vd: 5801) trong TrollVNC rồi bấm <b>Nhúng noVNC</b> để điều khiển ngay tại đây.</p>
-                <p style="color:#58a6ff;">Bạn có thể kéo thả Ảnh / Video / File vào bất cứ đâu để gửi thẳng sang iPhone!</p>
+                <h2 style="color:#e6edf3;margin-bottom:8px;">fakeRemote — USB & Wi-Fi</h2>
+                <p>1. Chọn thiết bị <b>[USB]</b> ở góc trên để điều khiển & truyền ảnh/video siêu tốc qua cáp USB.<br/>
+                2. Bấm <b>Mở TightVNC</b> để điều khiển siêu mượt, hoặc bật HTTP port để dùng <b>Nhúng noVNC</b>.</p>
+                <p style="color:#3fb950;">Kéo thả Ảnh / Video / File vào bất kỳ đâu để đẩy thẳng vào Album Ảnh iPhone!</p>
             </div></body></html>
             """
         )
         left_layout.addWidget(self.webview, 1)
         splitter.addWidget(left_panel)
 
-        # Right: Transfer & Browser Panel
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(6, 0, 0, 0)
         right_layout.setSpacing(8)
 
-        # Drop zone
         self.drop_zone = DropZone()
         self.drop_zone.files_dropped.connect(self.start_upload)
         right_layout.addWidget(self.drop_zone)
 
-        # Upload options
         opt_row1 = QHBoxLayout()
         opt_row1.addWidget(QLabel("Đích lưu:"))
         self.target_combo = QComboBox()
@@ -482,7 +768,7 @@ class TrollVNCPlusWindow(QMainWindow):
         opt_row2.addWidget(QLabel("Tên Album:"))
         self.album_combo = QComboBox()
         self.album_combo.setEditable(True)
-        self.album_combo.addItem("")  # Recents only
+        self.album_combo.addItem("")
         self.album_combo.addItem("PC Transfers")
         self.album_combo.setCurrentText("PC Transfers")
         opt_row2.addWidget(self.album_combo, 1)
@@ -492,7 +778,6 @@ class TrollVNCPlusWindow(QMainWindow):
         opt_row2.addWidget(self.ffmpeg_chk)
         right_layout.addLayout(opt_row2)
 
-        # Pick buttons
         btn_row = QHBoxLayout()
         pick_media_btn = QPushButton("Chọn Ảnh / Video gửi lên iPhone")
         pick_media_btn.setObjectName("PrimaryBtn")
@@ -504,19 +789,16 @@ class TrollVNCPlusWindow(QMainWindow):
         btn_row.addWidget(pick_file_btn)
         right_layout.addLayout(btn_row)
 
-        # Progress bar
         self.progress = QProgressBar()
         self.progress.setValue(0)
         right_layout.addWidget(self.progress)
 
-        # Tabs: Photos on iPhone / Files on iPhone / Log
         self.tabs = QTabWidget()
 
-        # Tab 1: Photos on iPhone
         photos_tab = QWidget()
         p_layout = QVBoxLayout(photos_tab)
         p_btns = QHBoxLayout()
-        refresh_p_btn = QPushButton("Tải lại Ảnh/Video trên iPhone")
+        refresh_p_btn = QPushButton("Tải lại Ảnh/Video")
         refresh_p_btn.clicked.connect(self.refresh_photos)
         dl_p_btn = QPushButton("Tải mục đang chọn về PC")
         dl_p_btn.setObjectName("AccentBtn")
@@ -534,11 +816,10 @@ class TrollVNCPlusWindow(QMainWindow):
         p_layout.addWidget(self.photos_table)
         self.tabs.addTab(photos_tab, "Ảnh/Video trên iPhone")
 
-        # Tab 2: Files on iPhone
         files_tab = QWidget()
         f_layout = QVBoxLayout(files_tab)
         f_btns = QHBoxLayout()
-        refresh_f_btn = QPushButton("Tải lại Tệp trên iPhone")
+        refresh_f_btn = QPushButton("Tải lại Tệp")
         refresh_f_btn.clicked.connect(self.refresh_files)
         dl_f_btn = QPushButton("Tải tệp đang chọn về PC")
         dl_f_btn.setObjectName("AccentBtn")
@@ -556,7 +837,6 @@ class TrollVNCPlusWindow(QMainWindow):
         f_layout.addWidget(self.files_table)
         self.tabs.addTab(files_tab, "Tệp trên iPhone")
 
-        # Tab 3: Log
         self.log_box = QTextEdit()
         self.log_box.setReadOnly(True)
         self.log_box.setFont(QFont("Consolas", 10))
@@ -564,13 +844,77 @@ class TrollVNCPlusWindow(QMainWindow):
 
         right_layout.addWidget(self.tabs, 1)
         splitter.addWidget(right_panel)
-        splitter.setSizes([580, 660])
+        splitter.setSizes([580, 680])
         root.addWidget(splitter, 1)
 
+    def current_device(self) -> dict | None:
+        idx = self.ip_combo.currentIndex()
+        if idx >= 0:
+            data = self.ip_combo.itemData(idx)
+            if isinstance(data, dict) and self.ip_combo.currentText() == data.get("label"):
+                return data
+        text = self.ip_combo.currentText().strip()
+        if not text:
+            return None
+        ip = text.split()[0]
+        return {"mode": "wifi", "device_id": None, "ip": ip}
+
+    def resolve_endpoint(self, kind: str) -> tuple[str, int, bool]:
+        """Returns (host, port, is_usb)."""
+        dev = self.current_device()
+        if not dev:
+            return ("", 0, False)
+        if dev["mode"] == "usb" and dev.get("device_id") is not None:
+            self._ensure_usb_forwarders(dev["device_id"])
+            return ("127.0.0.1", self.usb_forwarders[kind].local_port, True)
+        port_map = {
+            "vnc": int(self.vnc_port_edit.text().strip() or "5901"),
+            "media": int(self.media_port_edit.text().strip() or "5910"),
+            "http": int(self.http_port_edit.text().strip() or "5801"),
+        }
+        return (dev["ip"], port_map[kind], False)
+
     def media_base_url(self) -> str:
-        ip = self.ip_edit.text().strip()
-        port = self.media_port_edit.text().strip() or "5910"
-        return f"http://{ip}:{port}"
+        host, port, _ = self.resolve_endpoint("media")
+        return f"http://{host}:{port}"
+
+    def scan_devices(self):
+        if self.scan_worker and self.scan_worker.isRunning():
+            return
+        self.scan_btn.setEnabled(False)
+        self.scan_btn.setText("Đang quét...")
+        vnc_p = int(self.vnc_port_edit.text().strip() or "5901")
+        media_p = int(self.media_port_edit.text().strip() or "5910")
+        self.scan_worker = ScanDevicesWorker(vnc_p, media_p)
+        self.scan_worker.log_signal.connect(self.log)
+        self.scan_worker.found_signal.connect(self._on_scan_done)
+        self.scan_worker.start()
+
+    def _on_scan_done(self, devices: list):
+        self.scan_btn.setEnabled(True)
+        self.scan_btn.setText("Quét USB / LAN")
+        self.ip_combo.clear()
+        if not devices:
+            self.status_lbl.setText("Không thấy thiết bị")
+            self.log("[Quét] Không tìm thấy iPhone nào qua USB hoặc LAN.")
+            return
+        best_idx = 0
+        for i, d in enumerate(devices):
+            self.ip_combo.addItem(d["label"], d)
+            self.log(f"[Quét] Tìm thấy: {d['label']}")
+        # Prefer USB with media, then Wi-Fi with media
+        for i, d in enumerate(devices):
+            if d["mode"] == "usb" and d["media"]:
+                best_idx = i
+                break
+            if d["media"] and not (devices[best_idx]["mode"] == "usb" and devices[best_idx]["media"]):
+                best_idx = i
+        self.ip_combo.setCurrentIndex(best_idx)
+        if devices[best_idx]["media"]:
+            self.connect_and_refresh()
+
+    def _on_device_selected(self, idx: int):
+        self.connect_and_refresh()
 
     def log(self, msg: str):
         self.log_box.append(msg)
@@ -589,28 +933,35 @@ class TrollVNCPlusWindow(QMainWindow):
         if not exe:
             QMessageBox.warning(self, "Không tìm thấy TightVNC", "Không tìm thấy tvnviewer.exe trên máy.")
             return
-        ip = self.ip_edit.text().strip()
-        port = self.vnc_port_edit.text().strip() or "5901"
-        subprocess.Popen([exe, f"{ip}::{port}"])
-        self.log(f"[VNC] Đã mở TightVNC Viewer -> {ip}::{port}")
+        host, port, is_usb = self.resolve_endpoint("vnc")
+        if not host:
+            QMessageBox.warning(self, "Chưa chọn iPhone", "Vui lòng chọn hoặc nhập IP iPhone.")
+            return
+        subprocess.Popen([exe, f"{host}::{port}"])
+        self.log(f"[VNC] Đã mở TightVNC Viewer ({'USB' if is_usb else 'Wi-Fi'}) -> {host}::{port}")
 
     def load_novnc(self):
-        ip = self.ip_edit.text().strip()
-        port = self.http_port_edit.text().strip() or "5801"
-        url = f"http://{ip}:{port}/vnc.html?autoconnect=1&resize=scale"
+        host, port, _ = self.resolve_endpoint("http")
+        if not host:
+            return
+        url = f"http://{host}:{port}/vnc.html?autoconnect=1&resize=scale"
         self.webview.load(QUrl(url))
         self.log(f"[noVNC] Đang tải {url}")
 
     def connect_and_refresh(self):
-        url = f"{self.media_base_url()}/api/ping"
+        host, port, is_usb = self.resolve_endpoint("media")
+        if not host:
+            return
+        url = f"http://{host}:{port}/api/ping"
         try:
             r = requests.get(url, timeout=4)
             data = r.json()
             if data.get("ok"):
-                self.status_lbl.setText(f"Đã kết nối ({self.ip_edit.text().strip()})")
+                tag = "Cáp USB" if is_usb else host
+                self.status_lbl.setText(f"Đã kết nối ({tag})")
                 self.status_lbl.setStyleSheet("color: #3fb950; font-weight: 600;")
                 self.log(
-                    f"[PING] OK | VNC:{data.get('vncPort')} | Media:{data.get('mediaPort')} | "
+                    f"[PING] OK ({tag}) | VNC:{data.get('vncPort')} | Media:{data.get('mediaPort')} | "
                     f"PhotosAuth:{data.get('photosAuth')} | UID:{data.get('uid')}"
                 )
                 self.refresh_albums()
@@ -686,13 +1037,19 @@ class TrollVNCPlusWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             QMessageBox.information(self, "Đang truyền", "Vui lòng đợi tác vụ hiện tại hoàn tất.")
             return
+        host, port, is_usb = self.resolve_endpoint("media")
+        if not host:
+            QMessageBox.warning(self, "Chưa chọn iPhone", "Vui lòng chọn thiết bị trước khi gửi.")
+            return
         self.tabs.setCurrentWidget(self.log_box)
         self.worker = UploadWorker(
-            base_url=self.media_base_url(),
+            host=host,
+            port=port,
             file_paths=paths,
             target=self.target_combo.currentData(),
             album=self.album_combo.currentText(),
             auto_convert_video=self.ffmpeg_chk.isChecked(),
+            via_usb=is_usb,
         )
         self.worker.log_signal.connect(self.log)
         self.worker.progress_signal.connect(self.progress.setValue)

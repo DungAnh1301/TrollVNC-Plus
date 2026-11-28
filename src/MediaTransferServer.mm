@@ -9,6 +9,7 @@
 #endif
 
 #import "MediaTransferServer.h"
+#import "ClipboardManager.h"
 
 #import <Foundation/Foundation.h>
 #import <Photos/Photos.h>
@@ -372,6 +373,50 @@ static void handleDownloadPhoto(int fd, NSDictionary<NSString *, NSString *> *qu
     [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
 }
 
+static void handleGetClipboard(int fd) {
+    __block NSString *text = @"";
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        text = [[ClipboardManager sharedManager] currentString] ?: @"";
+    });
+    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"text" : text});
+}
+
+static void handleSetClipboard(int fd,
+                               NSDictionary<NSString *, NSString *> *headers,
+                               const uint8_t *initialBody,
+                               size_t initialBodyLen) {
+    long long contentLength = [headers[@"content-length"] longLongValue];
+    if (contentLength < 0 || contentLength > 4 * 1024 * 1024) {
+        sendJSONResponse(fd, 400, @"Bad Request", @{@"ok" : @NO, @"error" : @"Invalid clipboard size"});
+        return;
+    }
+
+    NSMutableData *buf = [NSMutableData dataWithCapacity:(NSUInteger)contentLength];
+    if (initialBodyLen > 0) {
+        size_t take = (size_t)MIN((long long)initialBodyLen, contentLength);
+        [buf appendBytes:initialBody length:take];
+    }
+    uint8_t tmp[16384];
+    while ((long long)buf.length < contentLength) {
+        size_t want = (size_t)MIN((long long)sizeof(tmp), contentLength - (long long)buf.length);
+        ssize_t n = recv(fd, tmp, want, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (n == 0)
+            break;
+        [buf appendBytes:tmp length:(NSUInteger)n];
+    }
+
+    NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        [[ClipboardManager sharedManager] setStringFromRemote:text];
+    });
+    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"length" : @(text.length)});
+}
+
 static void handleUpload(int fd,
                          NSDictionary<NSString *, NSString *> *query,
                          NSDictionary<NSString *, NSString *> *headers,
@@ -599,6 +644,10 @@ static void handleClientConnection(int cfd) {
             handleListPhotos(cfd, query);
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/photo_download"]) {
             handleDownloadPhoto(cfd, query);
+        } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/clipboard"]) {
+            handleGetClipboard(cfd);
+        } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/clipboard"]) {
+            handleSetClipboard(cfd, headers, initialBody, initialBodyLen);
         } else if ([method isEqualToString:@"POST"] && [path isEqualToString:@"/api/upload"]) {
             handleUpload(cfd, query, headers, initialBody, initialBodyLen);
         } else {
