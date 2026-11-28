@@ -11,7 +11,7 @@
         <scene sceneID="2qr-Pd-2eX">
             <objects>
                 <tableViewController id="MDC-vZ-TDf" sceneMemberID="viewController">
-                    <navigationItem key="navigationItem" title="TrollVNC" id="rlN-sS-Ujf"/>
+                    <navigationItem key="navigationItem" title="fakeRemote" id="rlN-sS-Ujf"/>
                 </tableViewController>
                 <placeholder placeholderIdentifier="IBFirstResponder" id="9vv-4L-y9b" userLabel="First Responder" customClass="UIResponder" sceneMemberID="firstResponder"/>
             </objects>

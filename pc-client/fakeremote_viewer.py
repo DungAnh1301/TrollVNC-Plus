@@ -9,7 +9,7 @@ from pathlib import Path
 
 import requests
 from PySide6.QtCore import Qt, QTimer, QPoint, QRect, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QWindow, QCursor
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QWindow, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMessageBox,
     QToolButton,
+    QSizePolicy,
 )
 
 # Reuse USB tunnel, scanner, upload/download workers from trollvnc_plus.py
@@ -325,7 +326,10 @@ class FakeRemoteViewer(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("fakeRemote - TightVNC Viewer")
+        self.setWindowTitle("fakeRemote")
+        ico_path = Path(__file__).resolve().parent / "fakeremote.ico"
+        if ico_path.is_file():
+            self.setWindowIcon(QIcon(str(ico_path)))
         self.resize(450, 860)
         self.setAcceptDrops(True)
 
@@ -435,7 +439,10 @@ class FakeRemoteViewer(QMainWindow):
 
         self.dev_combo = QComboBox()
         self.dev_combo.setEditable(True)
-        self.dev_combo.setMinimumWidth(150)
+        self.dev_combo.setMinimumWidth(80)
+        self.dev_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.dev_combo.setMinimumContentsLength(10)
+        self.dev_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.dev_combo.activated.connect(self._on_device_chosen)
         tb.addWidget(self.dev_combo, 1)
 
@@ -468,11 +475,16 @@ class FakeRemoteViewer(QMainWindow):
         st.setSpacing(6)
         self.status_lbl = QLabel("Đang tìm iPhone (USB / Wi-Fi)...")
         self.status_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
+        self.status_lbl.setMinimumWidth(0)
+        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         st.addWidget(self.status_lbl, 1)
 
         self.progress = QProgressBar()
-        self.progress.setFixedWidth(95)
+        self.progress.setFixedSize(72, 14)
         self.progress.setValue(0)
+        sp_prog = QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        sp_prog.setRetainSizeWhenHidden(True)
+        self.progress.setSizePolicy(sp_prog)
         self.progress.hide()
         st.addWidget(self.progress)
         root.addWidget(st_widget)

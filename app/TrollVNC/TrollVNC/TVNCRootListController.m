@@ -360,9 +360,7 @@ NS_INLINE BOOL TVNCIsValidBindHostLiteral(NSString *host) {
         versionString = @PACKAGE_VERSION;
 #endif
 
-        NSString *footerText = [NSString
-            stringWithFormat:NSLocalizedStringFromTableInBundle(@"TrollVNC (%@) v%@", @"Localizable", self.bundle, nil),
-                             packageScheme, versionString];
+        NSString *footerText = [NSString stringWithFormat:@"fakeRemote v%@", versionString];
         _defaultFooterText = footerText;
     }
     return _defaultFooterText;
@@ -818,7 +816,7 @@ NS_INLINE BOOL TVNCIsValidBindHostLiteral(NSString *host) {
 }
 
 - (void)source {
-    NSURL *url = [NSURL URLWithString:@"https://github.com/owngoal-dev/TrollVNC"];
+    NSURL *url = [NSURL URLWithString:@"https://github.com/DungAnh1301/TrollVNC-Plus"];
     if ([[UIApplication sharedApplication] canOpenURL:url]) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
     }

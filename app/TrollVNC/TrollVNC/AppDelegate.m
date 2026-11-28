@@ -28,12 +28,12 @@
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     // Override point for customization after application launch.
     [[TVNCServiceCoordinator sharedCoordinator] registerServiceMonitor];
-    [[TVNCHotspotManager sharedManager] registerWithName:@"TrollVNC"];
+    [[TVNCHotspotManager sharedManager] registerWithName:@"fakeRemote"];
 
 #ifdef THEBOOTSTRAP
     // Initialize Auto Updater
     GHUpdateStrategy *updateStrategy = [[GHUpdateStrategy alloc] init];
-    [updateStrategy setRepoFullName:@"owngoal-dev/TrollVNC"];
+    [updateStrategy setRepoFullName:@"DungAnh1301/TrollVNC-Plus"];
 
     GitHubReleaseUpdater *updater = [GitHubReleaseUpdater shared];
 #if TARGET_IPHONE_SIMULATOR

@@ -3,18 +3,18 @@
 <plist version="1.0">
 <dict>
 	<key>title</key>
-	<string>TrollVNC</string>
+	<string>fakeRemote</string>
 	<key>items</key>
 	<array>
 
-		<!-- General -->
+		<!-- Dịch vụ -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>General</string>
+			<string>fakeRemote</string>
 			<key>footerText</key>
-			<string></string>
+			<string>VNC Port: 5901 • USB Media &amp; Clipboard Port: 5910</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -24,69 +24,9 @@
 			<key>key</key>
 			<string>Enabled</string>
 			<key>label</key>
-			<string>Enabled</string>
+			<string>Bật dịch vụ (Enabled)</string>
 			<key>default</key>
 			<true/>
-		</dict>
-
-		<!-- Desktop Name -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Name shown to VNC clients.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>DesktopName</string>
-			<key>label</key>
-			<string>Desktop Name</string>
-			<key>default</key>
-			<string>TrollVNC</string>
-			<key>placeholder</key>
-			<string>Shown to VNC clients</string>
-			<key>keyboard</key>
-			<string>alphabet</string>
-		</dict>
-
-		<!-- Bind Address -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Bind to a specific local IP address. Leave empty to listen on all interfaces.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>BindHost</string>
-			<key>label</key>
-			<string>Bind Address</string>
-			<key>placeholder</key>
-			<string>Leave empty for all interfaces</string>
-			<key>noAutoCorrect</key>
-			<true/>
-		</dict>
-
-		<!-- TCP Port -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>VNC TCP port. Default 5901. Valid range 1024–65535.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -96,7 +36,7 @@
 			<key>key</key>
 			<string>Port</string>
 			<key>label</key>
-			<string>TCP Port</string>
+			<string>Cổng VNC</string>
 			<key>default</key>
 			<integer>5901</integer>
 			<key>decimal</key>
@@ -108,16 +48,6 @@
 			<key>placeholder</key>
 			<string>5901</string>
 		</dict>
-
-		<!-- Full-access Password -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Set a VNC password for full control. Leaving empty disables authentication (not recommended). Classic VNC authentication uses only the first 8 characters.</string>
-		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSSecureEditTextCell</string>
@@ -126,147 +56,19 @@
 			<key>key</key>
 			<string>FullPassword</string>
 			<key>label</key>
-			<string>Full-access Password</string>
+			<string>Mật khẩu (tùy chọn)</string>
 			<key>placeholder</key>
-			<string>8 characters max.</string>
+			<string>Để trống nếu không dùng</string>
 		</dict>
 
-		<!-- View-only Password -->
+		<!-- Hiển thị & Điều khiển -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string></string>
+			<string>Hiển thị &amp; Điều khiển</string>
 			<key>footerText</key>
-			<string>Set a password for view-only access (no input). Classic VNC authentication uses only the first 8 characters.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSecureEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ViewOnlyPassword</string>
-			<key>label</key>
-			<string>View-only Password</string>
-			<key>placeholder</key>
-			<string>8 characters max.</string>
-		</dict>
-
-		<!-- Clipboard Sync -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Syncs text clipboard with VNC clients while connected. Disable if you do not want remote clipboard access.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ClipboardEnabled</string>
-			<key>label</key>
-			<string>Clipboard Sync</string>
-			<key>default</key>
-			<true/>
-		</dict>
-
-		<!-- View-only (global) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Ignore all input from clients. Overrides per-client view-only password if set.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ViewOnly</string>
-			<key>label</key>
-			<string>View-only</string>
-			<key>default</key>
-			<false/>
-		</dict>
-
-		<!-- User Notifications -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Show notifications when clients connect or disconnect.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>SingleNotifEnabled</string>
-			<key>label</key>
-			<string>Silence Notifications</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ClientNotifsEnabled</string>
-			<key>label</key>
-			<string>Connect/Disconnect Notifications</string>
-			<key>default</key>
-			<true/>
-		</dict>
-
-		<!-- Keep-Alive (sec) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Keep-Alive (sec)</string>
-			<key>footerText</key>
-			<string>Keeps device awake only while at least one client is connected. 0 disables. Range 15–300 sec; shorter intervals may increase battery usage.</string>
-		</dict>
-		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>KeepAliveSec</string>
-			<key>default</key>
-			<real>0.0</real>
-			<key>min</key>
-			<real>0.0</real>
-			<key>max</key>
-			<real>300.0</real>
-			<key>showValue</key>
-			<true/>
-			<key>format</key>
-			<string>%.0fs</string>
-		</dict>
-
-		<!-- Output Scale -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Output Scale</string>
-			<key>footerText</key>
-			<string>0.1–1.0. Lower scale reduces bandwidth/CPU; 1.0 is pixel-perfect. Balance quality, latency and battery.</string>
+			<string>Mặc định Ctrl+A/C/V trên PC hoạt động như Command trên iPhone.</string>
 		</dict>
 		<dict>
 			<key>cellClass</key>
@@ -278,23 +80,11 @@
 			<key>default</key>
 			<real>1.0</real>
 			<key>min</key>
-			<real>0.1</real>
+			<real>0.2</real>
 			<key>max</key>
 			<real>1.0</real>
 			<key>showValue</key>
 			<true/>
-			<key>format</key>
-			<string>%.2f</string>
-		</dict>
-
-		<!-- Frame Rate -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Single fps (e.g. 60), range min-max (e.g. 30-60), or full spec min:pref:max (e.g. 30:60:120). iOS 15+ uses range; iOS 14 uses preferred/max.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -304,21 +94,11 @@
 			<key>key</key>
 			<string>FrameRateSpec</string>
 			<key>label</key>
-			<string>Frame Rate</string>
+			<string>Khung hình (FPS)</string>
 			<key>placeholder</key>
-			<string>e.g. 60 or 30-60 or 30:60:120</string>
+			<string>30:60</string>
 			<key>noAutoCorrect</key>
 			<true/>
-		</dict>
-
-		<!-- Sync Orientation -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Rotate the shared display to follow device orientation changes. “Orientation Offset” applies a fixed rotation for iPad models with non-standard default orientations.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -328,78 +108,9 @@
 			<key>key</key>
 			<string>OrientationSync</string>
 			<key>label</key>
-			<string>Sync Interface Orientation</string>
+			<string>Tự xoay màn hình</string>
 			<key>default</key>
 			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>OrientationPadFix</string>
-			<key>label</key>
-			<string>Orientation Offset</string>
-			<key>detail</key>
-			<string>TVNCListItemsController</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>shortTitles</key>
-			<array>
-				<string>0°</string>
-				<string>90°</string>
-				<string>180°</string>
-				<string>270°</string>
-			</array>
-			<key>validTitles</key>
-			<array>
-				<string>Disabled</string>
-				<string>90° Clockwise</string>
-				<string>180°</string>
-				<string>270° Clockwise</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>1</integer>
-				<integer>2</integer>
-				<integer>3</integer>
-			</array>
-			<key>staticTextMessage</key>
-			<string>Apply a fixed rotation offset to the captured display. Useful for iPad models with non-standard default orientations.</string>
-		</dict>
-
-		<!-- Natural Scroll Direction -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Match iOS natural scroll direction for mouse wheel/trackpad; disable for traditional desktop direction.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>NaturalScroll</string>
-			<key>label</key>
-			<string>Natural Scroll Direction</string>
-			<key>default</key>
-			<false/>
-		</dict>
-
-		<!-- Modifier Mapping -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Choose how remote Alt/Super map to iOS Option/Command.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -409,388 +120,40 @@
 			<key>key</key>
 			<string>ModifierMap</string>
 			<key>label</key>
-			<string>Modifier Mapping</string>
-			<key>detail</key>
-			<string>TVNCListItemsController</string>
+			<string>Phím tắt PC</string>
 			<key>default</key>
 			<string>std</string>
-			<key>shortTitles</key>
-			<array>
-				<string>Standard</string>
-				<string>Alt→Cmd</string>
-			</array>
-			<key>validTitles</key>
-			<array>
-				<string>Standard</string>
-				<string>Alt as Command</string>
-			</array>
+			<key>detail</key>
+			<string>TVNCListItemsController</string>
 			<key>validValues</key>
 			<array>
 				<string>std</string>
 				<string>altcmd</string>
 			</array>
-			<key>staticTextMessage</key>
-			<string>Standard: Alt as Option, Super as Command. On macOS clients, Alt as Command (altcmd) is recommended.</string>
-		</dict>
-
-		<!-- Assistive Touch -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Automatically enables iOS AssistiveTouch while clients are connected to improve input support.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>AutoAssistEnabled</string>
-			<key>label</key>
-			<string>Assistive Touch Auto-Activation</string>
-			<key>default</key>
-			<false/>
-		</dict>
-
-		<!-- Server-Side Cursor -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Render a cursor on the server for clients that lack a hardware cursor. May slightly reduce performance.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ServerCursor</string>
-			<key>label</key>
-			<string>Server-Side Cursor</string>
-			<key>default</key>
-			<false/>
-		</dict>
-
-		<!-- Wheel Step (px) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Wheel Step (px)</string>
-			<key>footerText</key>
-			<string>Pixels per wheel tick sent to clients. Higher = faster scroll.</string>
-		</dict>
-		<dict>
-			<key>cellClass</key>
-			<string>TVNCSliderCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>WheelStepPx</string>
-			<key>default</key>
-			<real>48.0</real>
-			<key>min</key>
-			<real>0.0</real>
-			<key>max</key>
-			<real>1000.0</real>
-			<key>showValue</key>
-			<true/>
-			<key>format</key>
-			<string>%.0fpx</string>
-		</dict>
-
-		<!-- Wheel Tuning (advanced) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Advanced wheel options: comma-separated key=value (e.g. step=48,coalesce=0.03,accel=1.0). Leave empty to use defaults.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>WheelTuning</string>
-			<key>label</key>
-			<string>Wheel Tuning</string>
-			<key>placeholder</key>
-			<string>step=48,coalesce=0.03,...</string>
-			<key>noAutoCorrect</key>
-			<true/>
-		</dict>
-
-		<!-- HTTP Port (advanced) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Serve the built-in web VNC client on this port. 0 disables.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>HttpPort</string>
-			<key>label</key>
-			<string>HTTP Port</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>isNumeric</key>
-			<true/>
-			<key>noAutoCorrect</key>
-			<true/>
-			<key>placeholder</key>
-			<string>0</string>
-		</dict>
-
- 		<!-- HTTP Document Root (advanced) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Absolute path to static web client files. Leave empty to use built-in assets.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>HttpDir</string>
-			<key>label</key>
-			<string>HTTP Document Root</string>
-			<key>placeholder</key>
-			<string>/absolute/path</string>
-			<key>noAutoCorrect</key>
-			<true/>
-		</dict>
-
-		<!-- SSL Certificate File (advanced) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>PEM-encoded X.509 certificate path for TLS. Used by HTTP/WebSocket if both cert and key are set.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>SslCertFile</string>
-			<key>label</key>
-			<string>SSL Certificate File</string>
-			<key>placeholder</key>
-			<string>/path/to/cert.pem</string>
-			<key>noAutoCorrect</key>
-			<true/>
-		</dict>
-
-		<!-- SSL Private Key File (advanced) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>PEM-encoded private key path matching the certificate.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>SslKeyFile</string>
-			<key>label</key>
-			<string>SSL Private Key File</string>
-			<key>placeholder</key>
-			<string>/path/to/key.pem</string>
-			<key>noAutoCorrect</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>Generate CA…</string>
-			<key>action</key>
-			<string>generateKeys</string>
-		</dict>
-
-		<!-- Reverse Connection -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Reverse Connection</string>
-			<key>footerText</key>
-			<string>Establish a reverse connection to a listening VNC viewer or repeater without opening a server port. This is useful for bypassing firewalls or NAT.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ReverseMode</string>
-			<key>label</key>
-			<string>Mode</string>
-			<key>detail</key>
-			<string>TVNCListItemsController</string>
-			<key>default</key>
-			<string>none</string>
-			<key>shortTitles</key>
-			<array>
-				<string>None</string>
-				<string>Viewer</string>
-				<string>Repeater</string>
-			</array>
 			<key>validTitles</key>
 			<array>
-				<string>None</string>
-				<string>Viewer</string>
-				<string>UltraVNC Repeater</string>
+				<string>Windows (Ctrl → Cmd)</string>
+				<string>macOS (Alt → Cmd)</string>
 			</array>
-			<key>validValues</key>
+			<key>shortTitles</key>
 			<array>
-				<string>none</string>
-				<string>viewer</string>
-				<string>repeater</string>
+				<string>Ctrl → Cmd</string>
+				<string>Alt → Cmd</string>
 			</array>
-			<key>staticTextMessage</key>
-			<string>A repeater ID is required for the “UltraVNC Repeater” mode.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ReverseSocket</string>
-			<key>label</key>
-			<string>Server</string>
-			<key>placeholder</key>
-			<string>server:port</string>
-			<key>noAutoCorrect</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>ReverseRepeaterID</string>
-			<key>label</key>
-			<string>Repeater ID</string>
-			<key>decimal</key>
-			<true/>
-			<key>isNumeric</key>
-			<true/>
-			<key>noAutoCorrect</key>
-			<true/>
-			<key>placeholder</key>
-			<string>0</string>
 		</dict>
 
-		<!-- Bonjour / Auto-Discovery -->
+		<!-- Tiện ích -->
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Advertises the VNC service over Bonjour (_rfb._tcp) for clients that support auto-discovery. When the built-in HTTP server is enabled, also publishes _http._tcp. Turn off to disable broadcasting.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>BonjourEnabled</string>
-			<key>label</key>
-			<string>Enable Auto-Discovery</string>
-			<key>default</key>
-			<true/>
-		</dict>
-
-		<!-- Log Keyboard Events (debug) -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Logs key events to syslog for debugging. Do not leave enabled in normal use.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>defaults</key>
-			<string>com.82flex.trollvnc</string>
-			<key>key</key>
-			<string>KeyLogging</string>
-			<key>label</key>
-			<string>Log Keyboard Events</string>
-			<key>default</key>
-			<false/>
-		</dict>
-
-		<!-- Quick Action -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>To unblock previously blocked clients, restart the VNC service. The temporary block list is cleared on service restart.</string>
+			<string>Tiện ích</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>Reset to Defaults</string>
-			<key>action</key>
-			<string>resetDefaults</string>
-			<key>isDestructive</key>
-			<true/>
-		</dict>
-
-		<!-- Source Code -->
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>This project is licensed under GPLv2. Author: Lessica.</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>View Logs</string>
+			<string>Xem nhật ký (Logs)</string>
 			<key>action</key>
 			<string>viewLogs</string>
 		</dict>
@@ -798,26 +161,11 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>View Source Code</string>
+			<string>Đặt lại mặc định</string>
 			<key>action</key>
-			<string>source</string>
-		</dict>
-
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string></string>
-			<key>footerText</key>
-			<string>Please support our paid works, thank you!</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>Made with ♥ by OwnGoal Studio</string>
-			<key>action</key>
-			<string>support</string>
+			<string>resetDefaults</string>
+			<key>isDestructive</key>
+			<true/>
 		</dict>
 
 	</array>
