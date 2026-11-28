@@ -267,7 +267,7 @@ NS_INLINE BOOL TVNCIsValidBindHostLiteral(NSString *host) {
     [super viewDidLoad];
 
     _notificationGenerator = [[UINotificationFeedbackGenerator alloc] init];
-    _primaryColor = [UIColor colorWithRed:35 / 255.0 green:158 / 255.0 blue:171 / 255.0 alpha:1.0];
+    _primaryColor = [UIColor colorWithRed:16 / 255.0 green:185 / 255.0 blue:129 / 255.0 alpha:1.0];
     [[UISwitch appearanceWhenContainedInInstancesOfClasses:@[
         [self class],
     ]] setOnTintColor:_primaryColor];
@@ -276,11 +276,94 @@ NS_INLINE BOOL TVNCIsValidBindHostLiteral(NSString *host) {
     ]] setMinimumTrackTintColor:_primaryColor];
     [self.view setTintColor:_primaryColor];
 
-    self.navigationItem.backBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"TrollVNC"
+    self.navigationItem.backBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"fakeRemote"
                                                                              style:UIBarButtonItemStylePlain
                                                                             target:nil
                                                                             action:nil];
     self.navigationItem.backBarButtonItem.tintColor = _primaryColor;
+
+    // Modern fakeRemote Hero Header Card
+    UIView *headerWrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 136)];
+    headerWrap.backgroundColor = [UIColor clearColor];
+
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 18.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = [[UIColor colorWithRed:16 / 255.0 green:185 / 255.0 blue:129 / 255.0 alpha:0.30] CGColor];
+    [headerWrap addSubview:card];
+
+    UIImage *appIcon = [UIImage imageNamed:@"icon" inBundle:self.bundle compatibleWithTraitCollection:nil];
+    UIImageView *iconView = [[UIImageView alloc] initWithImage:appIcon];
+    iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    iconView.contentMode = UIViewContentModeScaleAspectFill;
+    iconView.layer.cornerRadius = 14.0;
+    iconView.layer.masksToBounds = YES;
+    [card addSubview:iconView];
+
+    UILabel *titleLbl = [[UILabel alloc] init];
+    titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLbl.text = @"fakeRemote";
+    titleLbl.font = [UIFont systemFontOfSize:22.0 weight:UIFontWeightBold];
+    titleLbl.textColor = [UIColor labelColor];
+    [card addSubview:titleLbl];
+
+    UILabel *verPill = [[UILabel alloc] init];
+    verPill.translatesAutoresizingMaskIntoConstraints = NO;
+    verPill.text = [NSString stringWithFormat:@"  v%@  ", @PACKAGE_VERSION];
+    verPill.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    verPill.textColor = _primaryColor;
+    verPill.backgroundColor = [UIColor colorWithRed:16 / 255.0 green:185 / 255.0 blue:129 / 255.0 alpha:0.16];
+    verPill.layer.cornerRadius = 9.0;
+    verPill.layer.masksToBounds = YES;
+    [card addSubview:verPill];
+
+    NSString *ipStr = TVNCGetEn0IPAddress() ?: @"USB Ready";
+    UILabel *subLbl = [[UILabel alloc] init];
+    subLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    subLbl.text = [NSString stringWithFormat:@"IP: %@  •  VNC 5901  •  Media 5910", ipStr];
+    subLbl.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightMedium];
+    subLbl.textColor = [UIColor secondaryLabelColor];
+    [card addSubview:subLbl];
+
+    UILabel *featLbl = [[UILabel alloc] init];
+    featLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    featLbl.text = @"USB siêu tốc • Kéo thả Ảnh/Video • Copy/Paste 2 chiều";
+    featLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
+    featLbl.textColor = [UIColor tertiaryLabelColor];
+    [card addSubview:featLbl];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:headerWrap.topAnchor constant:12],
+        [card.bottomAnchor constraintEqualToAnchor:headerWrap.bottomAnchor constant:-6],
+        [card.leadingAnchor constraintEqualToAnchor:headerWrap.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:headerWrap.trailingAnchor constant:-16],
+
+        [iconView.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [iconView.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [iconView.widthAnchor constraintEqualToConstant:60],
+        [iconView.heightAnchor constraintEqualToConstant:60],
+
+        [titleLbl.topAnchor constraintEqualToAnchor:card.topAnchor constant:18],
+        [titleLbl.leadingAnchor constraintEqualToAnchor:iconView.trailingAnchor constant:14],
+
+        [verPill.centerYAnchor constraintEqualToAnchor:titleLbl.centerYAnchor],
+        [verPill.leadingAnchor constraintEqualToAnchor:titleLbl.trailingAnchor constant:8],
+        [verPill.heightAnchor constraintEqualToConstant:20],
+
+        [subLbl.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:6],
+        [subLbl.leadingAnchor constraintEqualToAnchor:titleLbl.leadingAnchor],
+        [subLbl.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+
+        [featLbl.topAnchor constraintEqualToAnchor:subLbl.bottomAnchor constant:4],
+        [featLbl.leadingAnchor constraintEqualToAnchor:titleLbl.leadingAnchor],
+        [featLbl.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+    ]];
+
+    if (self.table) {
+        self.table.tableHeaderView = headerWrap;
+    }
 
     if ([self hasManagedConfiguration]) {
         return;

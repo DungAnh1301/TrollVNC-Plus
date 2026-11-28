@@ -39,7 +39,10 @@ from PySide6.QtWidgets import (
     QFrame,
     QMessageBox,
 )
-from PySide6.QtWebEngineWidgets import QWebEngineView
+try:
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+except ImportError:
+    QWebEngineView = None
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
 IOS_VIDEO_EXTS = {".mp4", ".mov", ".m4v"}
@@ -61,6 +64,20 @@ def find_ffmpeg() -> str | None:
 
 
 def find_tightvnc() -> str | None:
+    # 1. Check bundled vnc_core.exe inside PyInstaller portable package
+    base_dirs = []
+    if getattr(sys, "frozen", False):
+        base_dirs.append(Path(sys.executable).resolve().parent)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            base_dirs.append(Path(meipass))
+    base_dirs.append(Path(__file__).resolve().parent)
+    for d in base_dirs:
+        for name in ("vnc_core.exe", "tvnviewer.exe"):
+            cand = d / name
+            if cand.is_file():
+                return str(cand)
+    # 2. Fallback to installed TightVNC on system
     for p in TIGHTVNC_PATHS:
         if os.path.isfile(p):
             return p
@@ -151,9 +168,10 @@ def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0
 class USBPortForwarder:
     """Forwards a local 127.0.0.1:<local_port> TCP listener directly to iPhone via USB usbmuxd."""
 
-    def __init__(self, device_id: int, remote_port: int):
+    def __init__(self, device_id: int, remote_port: int, rfb_fix_ctrl: bool = False):
         self.device_id = device_id
         self.remote_port = remote_port
+        self.rfb_fix_ctrl = rfb_fix_ctrl
         self._stop = threading.Event()
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -163,6 +181,16 @@ class USBPortForwarder:
         self._srv.settimeout(1.0)
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return bytes(buf)
+            buf.extend(chunk)
+        return bytes(buf)
 
     def _pipe(self, src: socket.socket, dst: socket.socket):
         buf = bytearray(262144)
@@ -181,6 +209,100 @@ class USBPortForwarder:
             except OSError:
                 pass
 
+    def _pipe_rfb_client_to_server(self, cfd: socket.socket, ufd: socket.socket):
+        """
+        Pass RFB client->server stream while fixing Windows TightVNC Ctrl+A..Z control codes
+        (keysym 0x01..0x1A -> 'a'..'z') and suppressing legacy Latin-1 ClientCutText
+        so our instant UTF-8 USB clipboard is never overwritten.
+        """
+        try:
+            # 1. Client ProtocolVersion (12 bytes: "RFB 003.008\n")
+            ver = self._recv_exact(cfd, 12)
+            if len(ver) < 12:
+                return
+            ufd.sendall(ver)
+
+            # 2. Security type selection (1 byte)
+            sec = self._recv_exact(cfd, 1)
+            if len(sec) < 1:
+                return
+            ufd.sendall(sec)
+            sec_type = sec[0]
+            if sec_type == 2:
+                chal = self._recv_exact(cfd, 16)
+                if len(chal) < 16:
+                    return
+                ufd.sendall(chal)
+            elif sec_type != 1:
+                self._pipe(cfd, ufd)
+                return
+
+            # 3. ClientInit (1 byte)
+            cinit = self._recv_exact(cfd, 1)
+            if len(cinit) < 1:
+                return
+            ufd.sendall(cinit)
+
+            # 4. RFB Client -> Server message loop
+            while not self._stop.is_set():
+                hdr = self._recv_exact(cfd, 1)
+                if not hdr:
+                    break
+                mtype = hdr[0]
+                if mtype == 0:
+                    rest = self._recv_exact(cfd, 19)
+                    if len(rest) < 19:
+                        break
+                    ufd.sendall(hdr + rest)
+                elif mtype == 2:
+                    sub = self._recv_exact(cfd, 3)
+                    if len(sub) < 3:
+                        break
+                    count = struct.unpack(">H", sub[1:3])[0]
+                    encs = self._recv_exact(cfd, count * 4)
+                    if len(encs) < count * 4:
+                        break
+                    ufd.sendall(hdr + sub + encs)
+                elif mtype == 3:
+                    rest = self._recv_exact(cfd, 9)
+                    if len(rest) < 9:
+                        break
+                    ufd.sendall(hdr + rest)
+                elif mtype == 4:
+                    rest = self._recv_exact(cfd, 7)
+                    if len(rest) < 7:
+                        break
+                    down = rest[0]
+                    ks = struct.unpack(">I", rest[3:7])[0]
+                    if 0x01 <= ks <= 0x1A:
+                        new_ks = ord("a") + (ks - 1)
+                        ufd.sendall(struct.pack(">BBHI", 4, down, 0, new_ks))
+                    else:
+                        ufd.sendall(hdr + rest)
+                elif mtype == 5:
+                    rest = self._recv_exact(cfd, 5)
+                    if len(rest) < 5:
+                        break
+                    ufd.sendall(hdr + rest)
+                elif mtype == 6:
+                    sub = self._recv_exact(cfd, 7)
+                    if len(sub) < 7:
+                        break
+                    length = struct.unpack(">I", sub[3:7])[0]
+                    if length > 0:
+                        _ = self._recv_exact(cfd, length)
+                else:
+                    ufd.sendall(hdr)
+                    self._pipe(cfd, ufd)
+                    return
+        except OSError:
+            pass
+        finally:
+            try:
+                ufd.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
     def _handle_client(self, cfd: socket.socket):
         cfd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
@@ -193,7 +315,8 @@ class USBPortForwarder:
         except Exception:
             cfd.close()
             return
-        t1 = threading.Thread(target=self._pipe, args=(cfd, ufd), daemon=True)
+        c2s = self._pipe_rfb_client_to_server if self.rfb_fix_ctrl else self._pipe
+        t1 = threading.Thread(target=c2s, args=(cfd, ufd), daemon=True)
         t2 = threading.Thread(target=self._pipe, args=(ufd, cfd), daemon=True)
         t1.start()
         t2.start()

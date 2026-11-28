@@ -1,10 +1,14 @@
 import os
 import sys
 import time
+import queue
+import struct
+import socket
 import ctypes
 import threading
 import ctypes.wintypes as wt
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 import requests
@@ -34,7 +38,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
 )
 
-# Reuse USB tunnel, scanner, upload/download workers from trollvnc_plus.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from trollvnc_plus import (
     USBPortForwarder,
@@ -47,13 +50,67 @@ from trollvnc_plus import (
 )
 
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 GWL_STYLE = -16
+GWL_EXSTYLE = -20
 WS_CAPTION = 0x00C00000
+WS_BORDER = 0x00800000
+WS_DLGFRAME = 0x00400000
 WS_THICKFRAME = 0x00040000
 WS_MINIMIZEBOX = 0x00020000
 WS_MAXIMIZEBOX = 0x00010000
 WS_SYSMENU = 0x00080000
+WS_EX_CLIENTEDGE = 0x00000200
+WS_EX_WINDOWEDGE = 0x00000100
+WS_EX_DLGMODALFRAME = 0x00000001
+WS_EX_STATICEDGE = 0x00020000
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOZORDER = 0x0004
+SWP_FRAMECHANGED = 0x0020
 VK_LBUTTON = 0x01
+WM_SIZING = 0x0214
+WMSZ_LEFT = 1
+WMSZ_RIGHT = 2
+WMSZ_TOP = 3
+WMSZ_TOPLEFT = 4
+WMSZ_TOPRIGHT = 5
+WMSZ_BOTTOM = 6
+WMSZ_BOTTOMLEFT = 7
+WMSZ_BOTTOMRIGHT = 8
+
+
+def probe_rfb_aspect(host: str, port: int) -> float | None:
+    """Quickly read iPhone framebuffer width/height via RFB ServerInit (<10ms over USB)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect((host, port))
+        ver = s.recv(12)
+        if not ver.startswith(b"RFB "):
+            return None
+        s.sendall(ver)
+        nsec = s.recv(1)
+        if not nsec or nsec[0] == 0:
+            return None
+        types = s.recv(nsec[0])
+        if 1 not in types:
+            return None
+        s.sendall(b"\x01")
+        if s.recv(4) != b"\x00\x00\x00\x00":
+            return None
+        s.sendall(b"\x01")
+        init = s.recv(24)
+        if len(init) >= 4:
+            w = int.from_bytes(init[0:2], "big")
+            h = int.from_bytes(init[2:4], "big")
+            if w > 0 and h > 0:
+                return w / h
+    except Exception:
+        return None
+    finally:
+        s.close()
+    return None
 
 
 def find_hwnd_for_pid(pid: int) -> int | None:
@@ -71,7 +128,6 @@ def find_hwnd_for_pid(pid: int) -> int | None:
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value
-            # Prefer the actual VNC viewer window (not the connection dialog)
             if "TightVNC" in title or "fakeRemote" in title or "TrollVNC" in title or length > 0:
                 found.append((hwnd, title))
         return True
@@ -84,6 +140,177 @@ def find_hwnd_for_pid(pid: int) -> int | None:
             return hwnd
     return found[0][0]
 
+
+# ---------------------------------------------------------------------------
+# Full PC Keyboard -> RFB USB Client (0ms latency, zero HWND focus issues)
+# ---------------------------------------------------------------------------
+
+QT_KEY_TO_KEYSYM = {
+    Qt.Key_Return: 0xFF0D,
+    Qt.Key_Enter: 0xFF0D,
+    Qt.Key_Backspace: 0xFF08,
+    Qt.Key_Delete: 0xFFFF,
+    Qt.Key_Tab: 0xFF09,
+    Qt.Key_Backtab: 0xFF09,
+    Qt.Key_Escape: 0xFF1B,
+    Qt.Key_Home: 0xFF50,
+    Qt.Key_End: 0xFF57,
+    Qt.Key_PageUp: 0xFF55,
+    Qt.Key_PageDown: 0xFF56,
+    Qt.Key_Left: 0xFF51,
+    Qt.Key_Up: 0xFF52,
+    Qt.Key_Right: 0xFF53,
+    Qt.Key_Down: 0xFF54,
+    Qt.Key_Space: 0x0020,
+    Qt.Key_Shift: 0xFFE1,
+    Qt.Key_Control: 0xFFE3,
+    Qt.Key_Alt: 0xFFE9,
+    Qt.Key_Meta: 0xFFEB,
+    Qt.Key_CapsLock: 0xFFE5,
+    Qt.Key_Insert: 0xFF63,
+}
+for _i in range(1, 13):
+    QT_KEY_TO_KEYSYM[getattr(Qt, f"Key_F{_i}")] = 0xFFBD + _i
+
+
+def qt_event_to_keysym(event) -> int | None:
+    key = event.key()
+    if key in QT_KEY_TO_KEYSYM:
+        return QT_KEY_TO_KEYSYM[key]
+    if (event.modifiers() & Qt.ControlModifier) and (Qt.Key_A <= key <= Qt.Key_Z):
+        return ord("a") + (key - Qt.Key_A)
+    txt = event.text()
+    if txt and len(txt) == 1:
+        cp = ord(txt)
+        if 0x20 <= cp <= 0x7E:
+            return cp
+    if 0x20 <= key <= 0x7E:
+        if Qt.Key_A <= key <= Qt.Key_Z and not (event.modifiers() & Qt.ShiftModifier):
+            return ord("a") + (key - Qt.Key_A)
+        return key
+    return None
+
+
+class PersistentRFBKeyboard:
+    """Dedicated persistent RFB connection for 0ms full-keyboard forwarding over USB/LAN."""
+
+    def __init__(self):
+        self._host = ""
+        self._port = 0
+        self._sock: socket.socket | None = None
+        self._q: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._held: set[int] = set()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def set_target(self, host: str, port: int):
+        if host == self._host and port == self._port:
+            return
+        self._host = host
+        self._port = port
+        self._q.put(("reconnect", None))
+
+    def send_key(self, keysym: int, down: bool):
+        if down:
+            self._held.add(keysym)
+        else:
+            self._held.discard(keysym)
+        self._q.put(("key", (keysym, down)))
+
+    def release_all(self):
+        for ks in list(self._held):
+            self._q.put(("key", (ks, False)))
+        self._held.clear()
+
+    def close(self):
+        self._stop.set()
+        self._q.put(("stop", None))
+
+    def _close_sock(self):
+        if self._sock:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _connect(self) -> bool:
+        self._close_sock()
+        if not self._host or not self._port:
+            return False
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(3.0)
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.connect((self._host, self._port))
+            ver = s.recv(12)
+            if not ver.startswith(b"RFB "):
+                s.close()
+                return False
+            s.sendall(ver)
+            nsec = s.recv(1)[0]
+            types = s.recv(nsec)
+            if 1 not in types:
+                s.close()
+                return False
+            s.sendall(b"\x01")
+            if s.recv(4) != b"\x00\x00\x00\x00":
+                s.close()
+                return False
+            s.sendall(b"\x01")
+            init = s.recv(24)
+            nlen = int.from_bytes(init[20:24], "big")
+            if nlen > 0:
+                s.recv(nlen)
+            s.settimeout(0.05)
+            self._sock = s
+            return True
+        except Exception:
+            try:
+                s.close()
+            except OSError:
+                pass
+            return False
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                cmd, val = self._q.get(timeout=0.4)
+            except queue.Empty:
+                if self._sock:
+                    try:
+                        self._sock.recv(4096)
+                    except (socket.timeout, BlockingIOError):
+                        pass
+                    except OSError:
+                        self._close_sock()
+                continue
+
+            if cmd == "stop":
+                break
+            elif cmd == "reconnect":
+                self._close_sock()
+                self._connect()
+            elif cmd == "key":
+                ks, down = val
+                if not self._sock and not self._connect():
+                    continue
+                pkt = struct.pack(">BBHI", 4, 1 if down else 0, 0, ks)
+                try:
+                    self._sock.sendall(pkt)
+                except OSError:
+                    if self._connect():
+                        try:
+                            self._sock.sendall(pkt)
+                        except OSError:
+                            self._close_sock()
+        self._close_sock()
+
+
+# ---------------------------------------------------------------------------
+# UI Components
+# ---------------------------------------------------------------------------
 
 class DropOverlay(QWidget):
     """Top-level frameless translucent overlay that floats ABOVE native TightVNC HWND during file drags."""
@@ -157,7 +384,6 @@ class SetupDialog(QDialog):
         root = QVBoxLayout(self)
         tabs = QTabWidget()
 
-        # Tab 1: Transfer Settings
         cfg_tab = QWidget()
         cfg = QVBoxLayout(cfg_tab)
 
@@ -214,7 +440,6 @@ class SetupDialog(QDialog):
         cfg.addWidget(self.log_view, 1)
         tabs.addTab(cfg_tab, "Cài đặt & Nhật ký")
 
-        # Tab 2: Photos on iPhone
         p_tab = QWidget()
         pl = QVBoxLayout(p_tab)
         pb = QHBoxLayout()
@@ -235,7 +460,6 @@ class SetupDialog(QDialog):
         pl.addWidget(self.photos_tbl)
         tabs.addTab(p_tab, "Ảnh trên iPhone")
 
-        # Tab 3: Files on iPhone
         f_tab = QWidget()
         fl = QVBoxLayout(f_tab)
         fb = QHBoxLayout()
@@ -303,7 +527,6 @@ class SetupDialog(QDialog):
         item = self.photos_tbl.item(row, 0)
         dest, _ = QFileDialog.getSaveFileName(self, "Lưu Ảnh/Video", item.text())
         if dest:
-            import urllib.parse
             url = f"{self.viewer.media_base_url()}/api/photo_download?{urllib.parse.urlencode({'id': item.data(Qt.UserRole)})}"
             self.viewer.start_download(url, dest)
 
@@ -314,20 +537,21 @@ class SetupDialog(QDialog):
         name = self.files_tbl.item(row, 0).text()
         dest, _ = QFileDialog.getSaveFileName(self, "Lưu Tệp", name)
         if dest:
-            import urllib.parse
             url = f"{self.viewer.media_base_url()}/api/download?{urllib.parse.urlencode({'name': name})}"
             self.viewer.start_download(url, dest)
 
 
 class FakeRemoteViewer(QMainWindow):
-    """Single compact TightVNC-like window: embedded TightVNC Viewer + slim top bar + drag-and-drop."""
+    """Single compact bezel-tight fakeRemote window: TightVNC + Full USB Keyboard + 2-Way Clipboard + Drag-Drop."""
 
     ios_clip_received = Signal(str)
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("fakeRemote")
-        ico_path = Path(__file__).resolve().parent / "fakeremote.ico"
+        ico_path = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "fakeremote.ico")
+        if not ico_path.is_file():
+            ico_path = Path(__file__).resolve().parent / "fakeremote.ico"
         if ico_path.is_file():
             self.setWindowIcon(QIcon(str(ico_path)))
         self.resize(450, 860)
@@ -345,6 +569,7 @@ class FakeRemoteViewer(QMainWindow):
         self.active_usb_device_id: int | None = None
         self.vnc_proc: subprocess.Popen | None = None
         self.vnc_container: QWidget | None = None
+        self.kbd_client = PersistentRFBKeyboard()
         self.worker = None
         self.scan_worker = None
 
@@ -353,6 +578,8 @@ class FakeRemoteViewer(QMainWindow):
         self._last_ios_clip = ""
         self._suppress_pc_clip_event = False
         self._clip_poll_busy = False
+        self._phone_aspect = 1170.0 / 2532.0
+        self._top_chrome_h = 60
 
         self._apply_style()
         self._build_ui()
@@ -374,51 +601,90 @@ class FakeRemoteViewer(QMainWindow):
     def _apply_style(self):
         self.setStyleSheet("""
             QMainWindow, QDialog, QWidget {
-                background-color: #161b22;
-                color: #e6edf3;
+                background-color: #0b0f19;
+                color: #f1f5f9;
                 font-family: "Segoe UI", sans-serif;
                 font-size: 12px;
             }
             QComboBox, QLineEdit, QTextEdit, QTableWidget {
-                background-color: #0d1117;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-                padding: 3px 6px;
-                color: #e6edf3;
+                background-color: #111827;
+                border: 1px solid #1f2937;
+                border-radius: 6px;
+                padding: 4px 8px;
+                color: #f1f5f9;
+            }
+            QComboBox:hover, QLineEdit:focus {
+                border-color: #10b981;
+            }
+            QComboBox::drop-down {
+                border: none;
+                width: 22px;
             }
             QPushButton, QToolButton {
-                background-color: #21262d;
-                border: 1px solid #30363d;
-                border-radius: 4px;
-                padding: 3px 7px;
-                color: #e6edf3;
+                background-color: #161f30;
+                border: 1px solid #263248;
+                border-radius: 6px;
+                padding: 4px 8px;
+                color: #e2e8f0;
                 font-weight: 600;
             }
-            QPushButton:hover, QToolButton:hover { background-color: #30363d; }
-            QPushButton#PrimaryBtn { background-color: #238636; border-color: #2ea043; color: #fff; }
-            QPushButton#AccentBtn { background-color: #1f6feb; border-color: #388bfd; color: #fff; }
+            QPushButton:hover, QToolButton:hover {
+                background-color: #1e293b;
+                border-color: #10b981;
+                color: #ffffff;
+            }
+            QPushButton#PrimaryBtn {
+                background-color: #10b981;
+                border-color: #34d399;
+                color: #06281e;
+                font-weight: 700;
+            }
+            QPushButton#PrimaryBtn:hover { background-color: #34d399; }
+            QPushButton#AccentBtn {
+                background-color: #0ea5e9;
+                border-color: #38bdf8;
+                color: #082f49;
+                font-weight: 700;
+            }
+            QPushButton#AccentBtn:hover { background-color: #38bdf8; }
             QProgressBar {
-                border: 1px solid #30363d;
-                border-radius: 3px;
-                background: #0d1117;
+                border: 1px solid #1f2937;
+                border-radius: 6px;
+                background: #111827;
                 text-align: center;
                 font-size: 10px;
+                font-weight: 600;
+                color: #f1f5f9;
                 max-height: 14px;
             }
-            QProgressBar::chunk { background-color: #238636; }
-            QTabWidget::pane { border: 1px solid #30363d; border-radius: 4px; }
+            QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #10b981, stop:1 #06b6d4);
+                border-radius: 5px;
+            }
+            QTabWidget::pane {
+                border: 1px solid #1f2937;
+                border-radius: 6px;
+                background: #0f172a;
+            }
             QTabBar::tab {
-                background-color: #21262d;
-                color: #c9d1d9;
-                padding: 6px 12px;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
-                margin-right: 2px;
+                background-color: #161f30;
+                color: #94a3b8;
+                padding: 7px 14px;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                margin-right: 3px;
             }
             QTabBar::tab:selected {
-                background-color: #1f6feb;
-                color: #ffffff;
-                font-weight: 600;
+                background-color: #10b981;
+                color: #06281e;
+                font-weight: 700;
+            }
+            QHeaderView::section {
+                background-color: #161f30;
+                color: #94a3b8;
+                padding: 5px;
+                border: none;
+                border-bottom: 1px solid #1f2937;
             }
         """)
 
@@ -429,16 +695,17 @@ class FakeRemoteViewer(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # --- Slim Compact Toolbar (34px) ---
+        # --- Slim Compact Toolbar (38px) ---
         tb_widget = QWidget()
-        tb_widget.setFixedHeight(36)
-        tb_widget.setStyleSheet("background-color: #21262d; border-bottom: 1px solid #30363d;")
+        tb_widget.setFixedHeight(38)
+        tb_widget.setStyleSheet("background-color: #111827; border-bottom: 1px solid #1f2937;")
         tb = QHBoxLayout(tb_widget)
-        tb.setContentsMargins(6, 3, 6, 3)
-        tb.setSpacing(5)
+        tb.setContentsMargins(8, 4, 8, 4)
+        tb.setSpacing(6)
 
         self.dev_combo = QComboBox()
-        self.dev_combo.setEditable(True)
+        self.dev_combo.setEditable(False)
+        self.dev_combo.setFocusPolicy(Qt.NoFocus)
         self.dev_combo.setMinimumWidth(80)
         self.dev_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.dev_combo.setMinimumContentsLength(10)
@@ -448,28 +715,31 @@ class FakeRemoteViewer(QMainWindow):
 
         self.scan_btn = QToolButton()
         self.scan_btn.setText("↻")
+        self.scan_btn.setFocusPolicy(Qt.NoFocus)
         self.scan_btn.setToolTip("Quét lại USB & Wi-Fi")
         self.scan_btn.clicked.connect(self.scan_devices)
         tb.addWidget(self.scan_btn)
 
         self.send_btn = QToolButton()
         self.send_btn.setText("📤")
+        self.send_btn.setFocusPolicy(Qt.NoFocus)
         self.send_btn.setToolTip("Chọn Ảnh / Video / File gửi lên iPhone")
         self.send_btn.clicked.connect(self.pick_and_upload)
         tb.addWidget(self.send_btn)
 
         self.setup_btn = QToolButton()
         self.setup_btn.setText("⚙")
+        self.setup_btn.setFocusPolicy(Qt.NoFocus)
         self.setup_btn.setToolTip("Cài đặt Album, FFmpeg & Duyệt ảnh iPhone")
         self.setup_btn.clicked.connect(self.open_setup)
         tb.addWidget(self.setup_btn)
 
         root.addWidget(tb_widget)
 
-        # --- Slim Status + Progress Strip (20px) ---
+        # --- Slim Status + Progress Strip (22px) ---
         st_widget = QWidget()
         st_widget.setFixedHeight(22)
-        st_widget.setStyleSheet("background-color: #0d1117; border-bottom: 1px solid #21262d;")
+        st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
         st = QHBoxLayout(st_widget)
         st.setContentsMargins(8, 2, 8, 2)
         st.setSpacing(6)
@@ -494,18 +764,57 @@ class FakeRemoteViewer(QMainWindow):
         self.viewport.setStyleSheet("background-color: #000000;")
         self.viewport_layout = QVBoxLayout(self.viewport)
         self.viewport_layout.setContentsMargins(0, 0, 0, 0)
-        self.placeholder_lbl = QLabel("Đang kết nối TightVNC tới fakeRemote...\n\nKéo thả Ảnh / Video thẳng vào đây để gửi sang iPhone!")
+        self.placeholder_lbl = QLabel("Đang kết nối fakeRemote...\n\nGõ full bàn phím & kéo thả Ảnh / Video thẳng vào đây!")
         self.placeholder_lbl.setAlignment(Qt.AlignCenter)
         self.placeholder_lbl.setStyleSheet("color: #8b949e; font-size: 13px;")
         self.viewport_layout.addWidget(self.placeholder_lbl)
         root.addWidget(self.viewport, 1)
 
-        # Top-level translucent Drop Overlay that floats above native TightVNC HWND
+        # Top-level translucent Drop Overlay
         self.overlay = DropOverlay(self)
         self.overlay.files_dropped.connect(self.start_upload)
 
     def _viewport_global_rect(self) -> QRect:
         return QRect(self.viewport.mapToGlobal(QPoint(0, 0)), self.viewport.size())
+
+    def _frame_extra_size(self) -> tuple[int, int]:
+        fg = self.frameGeometry()
+        g = self.geometry()
+        extra_w = max(fg.width() - g.width(), 0)
+        extra_h = max(fg.height() - g.height(), 0) + self._top_chrome_h
+        return extra_w, extra_h
+
+    def _snap_window_to_aspect(self, target_viewport_h: int | None = None):
+        vp_h = target_viewport_h if target_viewport_h else max(self.viewport.height(), 500)
+        vp_w = max(int(round(vp_h * self._phone_aspect)), 220)
+        self.resize(vp_w, vp_h + self._top_chrome_h)
+
+    def nativeEvent(self, eventType, message):
+        if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = wt.MSG.from_address(int(message))
+            if msg.message == WM_SIZING and self._phone_aspect > 0:
+                rect = wt.RECT.from_address(msg.lParam)
+                edge = msg.wParam
+                extra_w, extra_h = self._frame_extra_size()
+                aspect = self._phone_aspect
+
+                cur_vp_w = max((rect.right - rect.left) - extra_w, 200)
+                cur_vp_h = max((rect.bottom - rect.top) - extra_h, 300)
+
+                if edge in (WMSZ_LEFT, WMSZ_RIGHT):
+                    new_vp_h = max(int(round(cur_vp_w / aspect)), 300)
+                    rect.bottom = rect.top + new_vp_h + extra_h
+                elif edge in (WMSZ_TOP, WMSZ_BOTTOM):
+                    new_vp_w = max(int(round(cur_vp_h * aspect)), 200)
+                    rect.right = rect.left + new_vp_w + extra_w
+                else:
+                    new_vp_w = max(int(round(cur_vp_h * aspect)), 200)
+                    if edge in (WMSZ_TOPLEFT, WMSZ_BOTTOMLEFT):
+                        rect.left = rect.right - (new_vp_w + extra_w)
+                    else:
+                        rect.right = rect.left + new_vp_w + extra_w
+                return True, 1
+        return super().nativeEvent(eventType, message)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -521,6 +830,26 @@ class FakeRemoteViewer(QMainWindow):
         self._last_pushed_clip = text
         self._last_ios_clip = text
         self._push_clipboard_async(text)
+
+    def _push_clipboard_async(self, text: str):
+        host, port, _ = self.resolve_endpoint("media")
+        if not host:
+            return
+        url = f"http://{host}:{port}/api/clipboard"
+        payload = text.encode("utf-8")
+
+        def _send():
+            try:
+                requests.post(
+                    url,
+                    data=payload,
+                    headers={"Content-Type": "text/plain; charset=utf-8"},
+                    timeout=2,
+                )
+            except Exception:
+                pass
+
+        threading.Thread(target=_send, daemon=True).start()
 
     def _poll_ios_clipboard(self):
         if self._clip_poll_busy:
@@ -556,26 +885,6 @@ class FakeRemoteViewer(QMainWindow):
         finally:
             self._suppress_pc_clip_event = False
 
-    def _push_clipboard_async(self, text: str):
-        host, port, _ = self.resolve_endpoint("media")
-        if not host:
-            return
-        url = f"http://{host}:{port}/api/clipboard"
-        payload = text.encode("utf-8")
-
-        def _send():
-            try:
-                requests.post(
-                    url,
-                    data=payload,
-                    headers={"Content-Type": "text/plain; charset=utf-8"},
-                    timeout=2,
-                )
-            except Exception:
-                pass
-
-        threading.Thread(target=_send, daemon=True).start()
-
     def _poll_external_drag(self):
         lbtn_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
         global_pos = QCursor.pos()
@@ -606,6 +915,26 @@ class FakeRemoteViewer(QMainWindow):
         if paths:
             self.start_upload(paths)
 
+    def keyPressEvent(self, event):
+        ks = qt_event_to_keysym(event)
+        if ks is not None:
+            self.kbd_client.send_key(ks, True)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        ks = qt_event_to_keysym(event)
+        if ks is not None:
+            self.kbd_client.send_key(ks, False)
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self.kbd_client.release_all()
+        super().focusOutEvent(event)
+
     def add_log(self, msg: str):
         self.logs.append(msg)
         self.status_lbl.setText(msg[:90])
@@ -620,7 +949,7 @@ class FakeRemoteViewer(QMainWindow):
         if self.active_usb_device_id == device_id and "media" in self.usb_forwarders:
             return
         self._clear_usb_forwarders()
-        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port)
+        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=True)
         self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port)
         self.active_usb_device_id = device_id
 
@@ -628,12 +957,9 @@ class FakeRemoteViewer(QMainWindow):
         idx = self.dev_combo.currentIndex()
         if idx >= 0:
             data = self.dev_combo.itemData(idx)
-            if isinstance(data, dict) and self.dev_combo.currentText() == data.get("label"):
+            if isinstance(data, dict):
                 return data
-        text = self.dev_combo.currentText().strip()
-        if not text:
-            return None
-        return {"mode": "wifi", "device_id": None, "ip": text.split()[0]}
+        return None
 
     def resolve_endpoint(self, kind: str) -> tuple[str, int, bool]:
         dev = self.current_device()
@@ -691,17 +1017,22 @@ class FakeRemoteViewer(QMainWindow):
         host, vnc_p, is_usb = self.resolve_endpoint("vnc")
         if not host:
             return
-        # Fetch albums in background-friendly way
         try:
             r = requests.get(f"{self.media_base_url()}/api/albums", timeout=2)
             self.cached_albums = r.json().get("albums", [])
         except Exception:
             pass
 
+        detected = probe_rfb_aspect(host, vnc_p)
+        if detected and 0.3 < detected < 3.0:
+            self._phone_aspect = detected
+        self._snap_window_to_aspect(min(max(self.viewport.height(), 680), 840))
+
         tag = "USB siêu tốc" if is_usb else host
-        self.setWindowTitle(f"fakeRemote ({tag}) - TightVNC Viewer")
-        self.status_lbl.setText(f"Đã kết nối ({tag}) — Kéo thả ảnh/video vào màn hình để gửi")
+        self.setWindowTitle(f"fakeRemote ({tag})")
+        self.status_lbl.setText(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
         self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
+        self.kbd_client.set_target(host, vnc_p)
         self._embed_tightvnc(host, vnc_p)
 
     def _embed_tightvnc(self, host: str, port: int):
@@ -711,7 +1042,9 @@ class FakeRemoteViewer(QMainWindow):
             return
         self._kill_vnc_proc()
         self.placeholder_lbl.show()
-        self.vnc_proc = subprocess.Popen([exe, f"-host={host}", f"-port={port}", "-scale=auto"])
+        self.vnc_proc = subprocess.Popen(
+            [exe, f"-host={host}", f"-port={port}", "-scale=auto", "-showcontrols=no"]
+        )
         self._embed_attempts = 0
         QTimer.singleShot(250, self._try_attach_vnc_hwnd)
 
@@ -725,14 +1058,17 @@ class FakeRemoteViewer(QMainWindow):
                 QTimer.singleShot(200, self._try_attach_vnc_hwnd)
             return
 
-        # Strip TightVNC's own titlebar/frame so it blends seamlessly inside our single window
         style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        style &= ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+        style &= ~(WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
         user32.SetWindowLongW(hwnd, GWL_STYLE, style)
+        exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        exstyle &= ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, exstyle)
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
 
         qwin = QWindow.fromWinId(hwnd)
         container = QWidget.createWindowContainer(qwin, self.viewport)
-        container.setFocusPolicy(Qt.StrongFocus)
+        container.setFocusPolicy(Qt.NoFocus)  # Keep keyboard focus in FakeRemoteViewer for 0ms PersistentRFBKeyboard
         self.placeholder_lbl.hide()
         self.viewport_layout.addWidget(container)
         self.vnc_container = container
@@ -798,6 +1134,8 @@ class FakeRemoteViewer(QMainWindow):
     def closeEvent(self, event):
         self._drag_timer.stop()
         self._clip_pull_timer.stop()
+        self.kbd_client.release_all()
+        self.kbd_client.close()
         if hasattr(self, "overlay"):
             self.overlay.close()
         self._kill_vnc_proc()
