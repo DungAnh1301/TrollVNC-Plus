@@ -321,6 +321,8 @@ class SetupDialog(QDialog):
 class FakeRemoteViewer(QMainWindow):
     """Single compact TightVNC-like window: embedded TightVNC Viewer + slim top bar + drag-and-drop."""
 
+    ios_clip_received = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("fakeRemote - TightVNC Viewer")
@@ -344,12 +346,19 @@ class FakeRemoteViewer(QMainWindow):
 
         self._dragging_from_outside = False
         self._last_pushed_clip = ""
+        self._last_ios_clip = ""
+        self._suppress_pc_clip_event = False
+        self._clip_poll_busy = False
 
         self._apply_style()
         self._build_ui()
 
-        # Instant PC -> iPhone UTF-8 clipboard sync over USB (< 5ms)
+        # Instant 2-way PC <-> iPhone UTF-8 clipboard sync over USB
+        self.ios_clip_received.connect(self._apply_ios_clipboard_to_pc)
         QApplication.clipboard().dataChanged.connect(self._on_pc_clipboard_changed)
+        self._clip_pull_timer = QTimer(self)
+        self._clip_pull_timer.timeout.connect(self._poll_ios_clipboard)
+        self._clip_pull_timer.start(600)
 
         # Monitor external file drags over the embedded TightVNC viewport
         self._drag_timer = QTimer(self)
@@ -492,11 +501,48 @@ class FakeRemoteViewer(QMainWindow):
             self.overlay.setGeometry(self._viewport_global_rect())
 
     def _on_pc_clipboard_changed(self):
+        if self._suppress_pc_clip_event:
+            return
         text = QApplication.clipboard().text()
         if not text or text == self._last_pushed_clip:
             return
         self._last_pushed_clip = text
+        self._last_ios_clip = text
         self._push_clipboard_async(text)
+
+    def _poll_ios_clipboard(self):
+        if self._clip_poll_busy:
+            return
+        host, port, _ = self.resolve_endpoint("media")
+        if not host:
+            return
+        self._clip_poll_busy = True
+        url = f"http://{host}:{port}/api/clipboard"
+
+        def _fetch():
+            try:
+                r = requests.get(url, timeout=1.5)
+                if r.status_code == 200:
+                    data = r.json()
+                    if data.get("ok"):
+                        ios_text = data.get("text", "")
+                        if ios_text and ios_text != self._last_ios_clip and ios_text != self._last_pushed_clip:
+                            self._last_ios_clip = ios_text
+                            self._last_pushed_clip = ios_text
+                            self.ios_clip_received.emit(ios_text)
+            except Exception:
+                pass
+            finally:
+                self._clip_poll_busy = False
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _apply_ios_clipboard_to_pc(self, text: str):
+        self._suppress_pc_clip_event = True
+        try:
+            QApplication.clipboard().setText(text)
+        finally:
+            self._suppress_pc_clip_event = False
 
     def _push_clipboard_async(self, text: str):
         host, port, _ = self.resolve_endpoint("media")
@@ -739,6 +785,7 @@ class FakeRemoteViewer(QMainWindow):
 
     def closeEvent(self, event):
         self._drag_timer.stop()
+        self._clip_pull_timer.stop()
         if hasattr(self, "overlay"):
             self.overlay.close()
         self._kill_vnc_proc()
