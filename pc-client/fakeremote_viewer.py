@@ -1451,12 +1451,12 @@ class FakeRemoteViewer(QMainWindow):
         self.usb_forwarders.clear()
         self.active_usb_device_id = None
 
-    def _ensure_usb_forwarders(self, device_id: int):
+    def _ensure_usb_forwarders(self, device_id: int, udid: str | None = None):
         if self.active_usb_device_id == device_id and "media" in self.usb_forwarders:
             return
         self._clear_usb_forwarders()
-        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=True)
-        self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port)
+        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=True, udid=udid)
+        self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port, udid=udid)
         self.active_usb_device_id = device_id
 
     def current_device(self) -> dict | None:
@@ -1472,7 +1472,7 @@ class FakeRemoteViewer(QMainWindow):
         if not dev:
             return ("", 0, False)
         if dev["mode"] == "usb" and dev.get("device_id") is not None:
-            self._ensure_usb_forwarders(dev["device_id"])
+            self._ensure_usb_forwarders(dev["device_id"], dev.get("udid"))
             return ("127.0.0.1", self.usb_forwarders[kind].local_port, True)
         port = self.vnc_port if kind == "vnc" else self.media_port
         return (dev["ip"], port, False)

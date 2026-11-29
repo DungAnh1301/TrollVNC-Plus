@@ -168,8 +168,9 @@ def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0
 class USBPortForwarder:
     """Forwards a local 127.0.0.1:<local_port> TCP listener directly to iPhone via USB usbmuxd."""
 
-    def __init__(self, device_id: int, remote_port: int, rfb_fix_ctrl: bool = False):
+    def __init__(self, device_id: int, remote_port: int, rfb_fix_ctrl: bool = False, udid: str | None = None):
         self.device_id = device_id
+        self.udid = udid
         self.remote_port = remote_port
         self.rfb_fix_ctrl = rfb_fix_ctrl
         self._stop = threading.Event()
@@ -313,8 +314,26 @@ class USBPortForwarder:
         try:
             ufd = usbmux_connect_device(self.device_id, self.remote_port)
         except Exception:
-            cfd.close()
-            return
+            # USB device_id can change after cable wiggle/replug/sleep -> auto-refresh by UDID
+            ufd = None
+            usb_devs = usbmux_list_usb_devices()
+            cand = None
+            if self.udid:
+                for d in usb_devs:
+                    if d.get("udid") == self.udid:
+                        cand = d
+                        break
+            if cand is None and usb_devs:
+                cand = usb_devs[0]
+            if cand and cand.get("device_id") is not None:
+                self.device_id = cand["device_id"]
+                try:
+                    ufd = usbmux_connect_device(self.device_id, self.remote_port)
+                except Exception:
+                    ufd = None
+            if ufd is None:
+                cfd.close()
+                return
         c2s = self._pipe_rfb_client_to_server if self.rfb_fix_ctrl else self._pipe
         t1 = threading.Thread(target=c2s, args=(cfd, ufd), daemon=True)
         t2 = threading.Thread(target=self._pipe, args=(ufd, cfd), daemon=True)
@@ -421,20 +440,42 @@ class UploadWorker(QThread):
         conn.endheaders()
 
         sent = 0
-        chunk_size = 512 * 1024  # 512 KB chunks for maximum USB/LAN throughput
+        chunk_size = 128 * 1024  # 128 KB chunks: saturates USB while staying gentle on usbmuxd buffers
         last_pct = -1
+        send_err = None
         with open(upload_path, "rb") as fp:
             while True:
                 data = fp.read(chunk_size)
                 if not data:
                     break
-                conn.send(data)
+                try:
+                    conn.send(data)
+                except OSError as e:
+                    send_err = e
+                    break
                 sent += len(data)
                 if file_size > 0:
                     pct = int(sent * 100 / file_size)
                     if pct != last_pct:
                         last_pct = pct
                         self.progress_signal.emit(pct)
+
+        if send_err is not None:
+            # Server may have returned an HTTP error (e.g. iPhone storage full) before closing the socket
+            try:
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", "ignore")
+                status = resp.status
+                conn.close()
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    parsed = {"ok": False, "error": raw[:300] or str(send_err)}
+                elapsed = max(time.perf_counter() - t0, 0.001)
+                return status, parsed, (sent / elapsed)
+            except Exception:
+                conn.close()
+                raise send_err
 
         resp = conn.getresponse()
         raw = resp.read().decode("utf-8", "ignore")
@@ -466,7 +507,13 @@ class UploadWorker(QThread):
             self.progress_signal.emit(0)
 
             try:
-                status, data, bps = self._stream_upload(upload_path, filename)
+                try:
+                    status, data, bps = self._stream_upload(upload_path, filename)
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.RemoteDisconnected):
+                    self.log_signal.emit("  -> Kết nối USB bị ngắt giữa chừng, đang tự động thử gửi lại...")
+                    self.progress_signal.emit(0)
+                    time.sleep(0.6)
+                    status, data, bps = self._stream_upload(upload_path, filename)
                 speed_str = f"{bps / (1024 * 1024):.1f} MB/s"
                 if status == 200 and data.get("ok"):
                     ok_count += 1
