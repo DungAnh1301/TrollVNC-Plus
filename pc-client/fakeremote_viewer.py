@@ -14,7 +14,7 @@ import urllib.parse
 from pathlib import Path
 
 import requests
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSize, Signal
+from PySide6.QtCore import Qt, QEvent, QTimer, QPoint, QRect, QSize, Signal
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
@@ -72,6 +72,8 @@ user32.IsIconic.argtypes = [wt.HWND]
 user32.IsIconic.restype = wt.BOOL
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.GetCursorPos.restype = wt.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wt.HWND
 GA_ROOT = 2
 kernel32 = ctypes.windll.kernel32
 GWL_STYLE = -16
@@ -246,6 +248,12 @@ class PersistentRFBKeyboard:
         for ks in list(self._held):
             self._q.put(("key", (ks, False)))
         self._held.clear()
+
+    def release_modifiers(self):
+        """Force-send KEY UP for all modifier keys so Alt+Tab / window switches never leave Alt/Ctrl/Shift stuck on iOS."""
+        self.release_all()
+        for ks in (0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFE1, 0xFFE2, 0xFFE7, 0xFFE8, 0xFFEB, 0xFFEC):
+            self._q.put(("key", (ks, False)))
 
     def close(self):
         self._stop.set()
@@ -1615,8 +1623,21 @@ class FakeRemoteViewer(QMainWindow):
             return
         super().keyReleaseEvent(event)
 
+    def _release_ios_modifiers_if_left(self):
+        fg = user32.GetForegroundWindow()
+        my_hwnd = int(self.winId())
+        root_fg = user32.GetAncestor(fg, GA_ROOT) if fg else 0
+        if root_fg != my_hwnd:
+            self.kbd_client.release_modifiers()
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            QTimer.singleShot(30, self._release_ios_modifiers_if_left)
+        super().changeEvent(event)
+
     def focusOutEvent(self, event):
         self.kbd_client.release_all()
+        QTimer.singleShot(30, self._release_ios_modifiers_if_left)
         super().focusOutEvent(event)
 
     def add_log(self, msg: str):
@@ -1860,6 +1881,7 @@ class FakeRemoteViewer(QMainWindow):
         self._update_capcut_btn()
 
     def start_qr_snip(self):
+        self.kbd_client.release_modifiers()
         self.snip_overlay.start_snip()
 
     def _on_qr_snipped(self, tmp_path: str):
@@ -1966,6 +1988,7 @@ class FakeRemoteViewer(QMainWindow):
         self.worker.start()
 
     def open_setup(self):
+        self.kbd_client.release_modifiers()
         dlg = SetupDialog(self)
         dlg.exec()
 
