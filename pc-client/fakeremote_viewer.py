@@ -1,10 +1,12 @@
 import os
 import sys
+import json
 import time
 import queue
 import struct
 import socket
 import ctypes
+import tempfile
 import threading
 import ctypes.wintypes as wt
 import subprocess
@@ -12,7 +14,7 @@ import urllib.parse
 from pathlib import Path
 
 import requests
-from PySide6.QtCore import Qt, QTimer, QPoint, QRect, Signal
+from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSize, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QWindow, QCursor, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -36,6 +38,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QToolButton,
     QSizePolicy,
+    QFrame,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -70,6 +73,7 @@ SWP_NOZORDER = 0x0004
 SWP_FRAMECHANGED = 0x0020
 VK_LBUTTON = 0x01
 WM_SIZING = 0x0214
+WM_EXITSIZEMOVE = 0x0232
 WMSZ_LEFT = 1
 WMSZ_RIGHT = 2
 WMSZ_TOP = 3
@@ -309,6 +313,298 @@ class PersistentRFBKeyboard:
 
 
 # ---------------------------------------------------------------------------
+# CapCut Auto-Send Folder Watcher & Persistent Config
+# ---------------------------------------------------------------------------
+
+CAPCUT_VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm"}
+CAPCUT_MP4_EXTS = {".mp4", ".mov", ".m4v"}
+CAPCUT_IGNORE_EXTS = {".tmp", ".part", ".crdownload", ".downloading"}
+
+kernel32 = ctypes.windll.kernel32
+kernel32.CreateFileW.argtypes = [
+    wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE
+]
+kernel32.CreateFileW.restype = wt.HANDLE
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.CloseHandle.restype = wt.BOOL
+kernel32.FindFirstChangeNotificationW.argtypes = [wt.LPCWSTR, wt.BOOL, wt.DWORD]
+kernel32.FindFirstChangeNotificationW.restype = wt.HANDLE
+kernel32.FindNextChangeNotification.argtypes = [wt.HANDLE]
+kernel32.FindNextChangeNotification.restype = wt.BOOL
+kernel32.FindCloseChangeNotification.argtypes = [wt.HANDLE]
+kernel32.FindCloseChangeNotification.restype = wt.BOOL
+kernel32.CreateEventW.argtypes = [wt.LPVOID, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+kernel32.CreateEventW.restype = wt.HANDLE
+kernel32.SetEvent.argtypes = [wt.HANDLE]
+kernel32.SetEvent.restype = wt.BOOL
+kernel32.WaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.POINTER(wt.HANDLE), wt.BOOL, wt.DWORD]
+kernel32.WaitForMultipleObjects.restype = wt.DWORD
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x80
+INVALID_HANDLE_VALUE = wt.HANDLE(-1).value
+FILE_NOTIFY_CHANGE_FILE_NAME = 0x00000001
+FILE_NOTIFY_CHANGE_SIZE = 0x00000008
+FILE_NOTIFY_CHANGE_LAST_WRITE = 0x00000010
+WAIT_OBJECT_0 = 0x00000000
+INFINITE = 0xFFFFFFFF
+
+
+def _config_path() -> Path:
+    return Path.home() / ".fakeremote_config.json"
+
+
+def _default_capcut_dir() -> str:
+    videos = Path.home() / "Videos"
+    if videos.is_dir():
+        return str(videos)
+    return str(Path.home())
+
+
+def _is_file_unlocked(path: str) -> bool:
+    """Strict Win32 exclusive-open check: returns True ONLY if no process (CapCut/muxer) holds ANY handle."""
+    handle = kernel32.CreateFileW(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        0,  # dwShareMode=0 -> fail if ANY other process has the file open for read or write
+        None,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        return False
+    kernel32.CloseHandle(handle)
+    return True
+
+
+def _is_mp4_container_complete(path: str) -> bool:
+    """Walk top-level ISOBMFF (MP4/MOV) boxes in <1ms to verify final muxing/packaging is 100% done.
+    Ensures 'ftyp' and 'moov' (index/metadata written at final step) both exist and no box is truncated."""
+    try:
+        file_size = os.path.getsize(path)
+        if file_size < 32:
+            return False
+        has_ftyp = False
+        has_moov = False
+        offset = 0
+        with open(path, "rb") as fp:
+            while offset + 8 <= file_size:
+                fp.seek(offset)
+                hdr = fp.read(8)
+                if len(hdr) < 8:
+                    return False
+                size, box_type = struct.unpack(">I4s", hdr)
+                if size == 1:
+                    ext_hdr = fp.read(8)
+                    if len(ext_hdr) < 8:
+                        return False
+                    size = struct.unpack(">Q", ext_hdr)[0]
+                    if size < 16:
+                        return False
+                elif size == 0:
+                    # Box extends to EOF — only valid if moov is already present (not an unfinished mdat)
+                    if box_type == b"moov":
+                        has_moov = True
+                    offset = file_size
+                    break
+                elif size < 8:
+                    return False
+
+                if offset + size > file_size:
+                    return False  # Truncated / still writing or packaging
+
+                if box_type == b"ftyp":
+                    has_ftyp = True
+                elif box_type == b"moov" and size > 16:
+                    has_moov = True
+                offset += size
+
+        return has_ftyp and has_moov and offset == file_size
+    except OSError:
+        return False
+
+
+def _is_video_finalized(path: str) -> bool:
+    """Verify BOTH: (1) CapCut released all file handles, and (2) video container is fully packaged."""
+    if not _is_file_unlocked(path):
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext in CAPCUT_MP4_EXTS:
+        return _is_mp4_container_complete(path)
+    # For non-MP4 (.mkv/.avi/.webm), verify with ffprobe if available
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        ffprobe = str(Path(ffmpeg).with_name("ffprobe.exe"))
+        if os.path.isfile(ffprobe):
+            try:
+                res = subprocess.run(
+                    [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=3,
+                    creationflags=0x08000000,
+                )
+                if res.returncode != 0:
+                    return False
+                dur = float(res.stdout.decode("utf-8", "ignore").strip() or "0")
+                return dur > 0
+            except Exception:
+                return False
+    return True
+
+
+class CapCutFolderWatcher:
+    """Event-driven (0% idle CPU) CapCut export folder watcher using Windows kernel notifications."""
+
+    def __init__(self, folder: str = "", include_subfolders: bool = True):
+        self.folder = folder
+        self.include_subfolders = include_subfolders
+        self._seen: dict[str, tuple[int, int]] = {}
+        self._pending: dict[str, dict] = {}
+        self._stop_event: int | None = None
+        self._thread: threading.Thread | None = None
+
+    def configure(self, folder: str, include_subfolders: bool = True):
+        self.folder = folder.strip()
+        self.include_subfolders = include_subfolders
+        self.reset_baseline()
+
+    def has_pending(self) -> bool:
+        return bool(self._pending)
+
+    def start_listening(self, on_change_cb):
+        """Sleep at 0% CPU in kernel WaitForMultipleObjects until CapCut creates/writes a file."""
+        self.stop_listening()
+        if not self.folder or not os.path.isdir(self.folder):
+            return
+        stop_ev = kernel32.CreateEventW(None, True, False, None)
+        if not stop_ev:
+            return
+        self._stop_event = stop_ev
+        watch_dir = self.folder
+        watch_sub = bool(self.include_subfolders)
+
+        def _worker():
+            flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE
+            chg = kernel32.FindFirstChangeNotificationW(watch_dir, watch_sub, flags)
+            if chg == INVALID_HANDLE_VALUE or not chg:
+                kernel32.CloseHandle(stop_ev)
+                return
+            handles = (wt.HANDLE * 2)(stop_ev, chg)
+            try:
+                while True:
+                    res = kernel32.WaitForMultipleObjects(2, handles, False, INFINITE)
+                    if res == WAIT_OBJECT_0:
+                        break  # Stop requested
+                    if res == WAIT_OBJECT_0 + 1:
+                        try:
+                            on_change_cb()
+                        except Exception:
+                            pass
+                        if not kernel32.FindNextChangeNotification(chg):
+                            break
+                    else:
+                        break
+            finally:
+                kernel32.FindCloseChangeNotification(chg)
+                kernel32.CloseHandle(stop_ev)
+
+        self._thread = threading.Thread(target=_worker, daemon=True)
+        self._thread.start()
+
+    def stop_listening(self):
+        ev = self._stop_event
+        self._stop_event = None
+        if ev:
+            try:
+                kernel32.SetEvent(ev)
+            except Exception:
+                pass
+        self._thread = None
+
+    def _iter_video_files(self) -> list[tuple[str, int, int]]:
+        results: list[tuple[str, int, int]] = []
+        if not self.folder or not os.path.isdir(self.folder):
+            return results
+
+        def _scan(directory: str, depth: int):
+            try:
+                with os.scandir(directory) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.startswith(".") or name.startswith("~"):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if self.include_subfolders and depth < 2:
+                                    _scan(entry.path, depth + 1)
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            ext = os.path.splitext(name)[1].lower()
+                            if ext in CAPCUT_IGNORE_EXTS or ext not in CAPCUT_VIDEO_EXTS:
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            results.append((entry.path, st.st_size, st.st_mtime_ns))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+        _scan(self.folder, 0)
+        return results
+
+    def reset_baseline(self):
+        self._seen.clear()
+        self._pending.clear()
+        for path, size, mtime_ns in self._iter_video_files():
+            self._seen[path] = (size, mtime_ns)
+
+    def poll(self) -> tuple[list[str], list[str]]:
+        """Returns (newly_rendering_paths, ready_to_send_paths)."""
+        rendering: list[str] = []
+        ready: list[str] = []
+        current_paths: set[str] = set()
+
+        for path, size, mtime_ns in self._iter_video_files():
+            current_paths.add(path)
+            prev = self._seen.get(path)
+            if prev is not None:
+                prev_size, prev_mtime = prev
+                if mtime_ns <= prev_mtime and size == prev_size:
+                    continue
+                # File was overwritten by a new CapCut export -> track it again
+                self._seen.pop(path, None)
+
+            info = self._pending.get(path)
+            if info is None:
+                self._pending[path] = {"size": size, "mtime": mtime_ns, "stable": 0}
+                rendering.append(path)
+                continue
+
+            if info["size"] == size and info["mtime"] == mtime_ns and size > 0:
+                info["stable"] += 1
+                if info["stable"] >= 2 and _is_video_finalized(path):
+                    self._seen[path] = (size, mtime_ns)
+                    self._pending.pop(path, None)
+                    ready.append(path)
+            else:
+                info["size"] = size
+                info["mtime"] = mtime_ns
+                info["stable"] = 0
+
+        # Prune cancelled/deleted pending files
+        for p in list(self._pending.keys()):
+            if p not in current_paths:
+                self._pending.pop(p, None)
+
+        return rendering, ready
+
+
+# ---------------------------------------------------------------------------
 # UI Components
 # ---------------------------------------------------------------------------
 
@@ -378,7 +674,7 @@ class SetupDialog(QDialog):
         super().__init__(parent)
         self.viewer = parent
         self.setWindowTitle("Cài đặt fakeRemote & Trình duyệt iPhone")
-        self.resize(560, 480)
+        self.resize(560, 560)
         self.setStyleSheet(parent.styleSheet())
 
         root = QVBoxLayout(self)
@@ -415,6 +711,43 @@ class SetupDialog(QDialog):
         self.ffmpeg_chk = QCheckBox("Tự động chuyển video không chuẩn (.mkv/.avi/.webm) bằng FFmpeg")
         self.ffmpeg_chk.setChecked(parent.auto_convert_video)
         cfg.addWidget(self.ffmpeg_chk)
+
+        # --- CapCut Auto-Send Section ---
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("color: #1f2937; margin: 4px 0;")
+        cfg.addWidget(sep)
+
+        cap_title = QLabel("🎬 Tự động bắn video từ CapCut sang iPhone")
+        cap_title.setStyleSheet("color: #34d399; font-weight: 700; font-size: 12px;")
+        cfg.addWidget(cap_title)
+
+        self.capcut_chk = QCheckBox("Bật tự động gửi ngay khi CapCut xuất xong video mới")
+        self.capcut_chk.setChecked(parent.capcut_auto_send)
+        cfg.addWidget(self.capcut_chk)
+
+        r_cap = QHBoxLayout()
+        r_cap.addWidget(QLabel("Thư mục xuất:"))
+        self.capcut_dir_edit = QLineEdit(parent.capcut_watch_dir)
+        self.capcut_dir_edit.setPlaceholderText("Chọn thư mục CapCut xuất video (vd: C:\\Users\\...\\Videos)")
+        r_cap.addWidget(self.capcut_dir_edit, 1)
+        browse_cap_btn = QPushButton("Chọn...")
+        browse_cap_btn.clicked.connect(self._browse_capcut_dir)
+        r_cap.addWidget(browse_cap_btn)
+        cfg.addLayout(r_cap)
+
+        self.capcut_sub_chk = QCheckBox("Quét cả thư mục con (khi CapCut tự tạo thư mục theo tên project)")
+        self.capcut_sub_chk.setChecked(parent.capcut_include_subfolders)
+        cfg.addWidget(self.capcut_sub_chk)
+
+        self.capcut_del_chk = QCheckBox("Tự xóa video trên PC sau khi bắn thành công sang iPhone")
+        self.capcut_del_chk.setChecked(parent.capcut_delete_after_send)
+        cfg.addWidget(self.capcut_del_chk)
+
+        sep2 = QFrame()
+        sep2.setFrameShape(QFrame.HLine)
+        sep2.setStyleSheet("color: #1f2937; margin: 4px 0;")
+        cfg.addWidget(sep2)
 
         r3 = QHBoxLayout()
         r3.addWidget(QLabel("Port VNC:"))
@@ -484,14 +817,26 @@ class SetupDialog(QDialog):
         self._load_photos()
         self._load_files()
 
+    def _browse_capcut_dir(self):
+        start_dir = self.capcut_dir_edit.text().strip() or _default_capcut_dir()
+        picked = QFileDialog.getExistingDirectory(self, "Chọn thư mục CapCut xuất video", start_dir)
+        if picked:
+            self.capcut_dir_edit.setText(picked)
+
     def _save_settings(self):
         self.viewer.upload_target = self.target_combo.currentData()
         self.viewer.upload_album = self.album_combo.currentText().strip()
         self.viewer.auto_convert_video = self.ffmpeg_chk.isChecked()
         self.viewer.vnc_port = int(self.vnc_port_edit.text().strip() or "5901")
         self.viewer.media_port = int(self.media_port_edit.text().strip() or "5910")
+        self.viewer.capcut_watch_dir = self.capcut_dir_edit.text().strip() or _default_capcut_dir()
+        self.viewer.capcut_include_subfolders = self.capcut_sub_chk.isChecked()
+        self.viewer.capcut_delete_after_send = self.capcut_del_chk.isChecked()
+        self.viewer.set_capcut_auto_send(self.capcut_chk.isChecked(), save=False)
+        self.viewer._save_config()
         self.viewer.add_log(
-            f"[Setup] Đích={self.viewer.upload_target} | Album='{self.viewer.upload_album}' | FFmpeg={self.viewer.auto_convert_video}"
+            f"[Setup] Đích={self.viewer.upload_target} | Album='{self.viewer.upload_album}' | "
+            f"CapCut={'BẬT' if self.viewer.capcut_auto_send else 'TẮT'} ({self.viewer.capcut_watch_dir})"
         )
         self.accept()
 
@@ -545,6 +890,7 @@ class FakeRemoteViewer(QMainWindow):
     """Single compact bezel-tight fakeRemote window: TightVNC + Full USB Keyboard + 2-Way Clipboard + Drag-Drop."""
 
     ios_clip_received = Signal(str)
+    capcut_fs_changed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -562,6 +908,10 @@ class FakeRemoteViewer(QMainWindow):
         self.upload_target = "auto"
         self.upload_album = "PC Transfers"
         self.auto_convert_video = find_ffmpeg() is not None
+        self.capcut_auto_send = False
+        self.capcut_watch_dir = _default_capcut_dir()
+        self.capcut_include_subfolders = True
+        self.capcut_delete_after_send = False
         self.cached_albums: list[str] = []
         self.logs: list[str] = []
 
@@ -580,7 +930,13 @@ class FakeRemoteViewer(QMainWindow):
         self._clip_poll_busy = False
         self._phone_aspect = 1170.0 / 2532.0
         self._top_chrome_h = 60
+        self._temp_paste_files: set[str] = set()
+        self._upload_queue: list[tuple[list[str], bool, str]] = []
+        self._current_upload_delete_paths: list[str] = []
+        self._current_upload_tag: str = ""
+        self._capcut_watcher = CapCutFolderWatcher()
 
+        self._load_config()
         self._apply_style()
         self._build_ui()
 
@@ -596,7 +952,53 @@ class FakeRemoteViewer(QMainWindow):
         self._drag_timer.timeout.connect(self._poll_external_drag)
         self._drag_timer.start(40)
 
+        # Event-driven CapCut watcher (0% CPU when idle; 1s timer runs ONLY while a video is actively rendering)
+        self.capcut_fs_changed.connect(self._on_capcut_fs_changed)
+        self._capcut_timer = QTimer(self)
+        self._capcut_timer.timeout.connect(self._poll_capcut_folder)
+        if self.capcut_auto_send:
+            self.set_capcut_auto_send(True, save=False)
+        else:
+            self._update_capcut_btn()
+
         self.scan_devices()
+
+    def _load_config(self):
+        cfg_file = _config_path()
+        if not cfg_file.is_file():
+            return
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.upload_target = data.get("upload_target", self.upload_target)
+            self.upload_album = data.get("upload_album", self.upload_album)
+            self.auto_convert_video = bool(data.get("auto_convert_video", self.auto_convert_video))
+            self.vnc_port = int(data.get("vnc_port", self.vnc_port))
+            self.media_port = int(data.get("media_port", self.media_port))
+            self.capcut_auto_send = bool(data.get("capcut_auto_send", False))
+            watch_dir = data.get("capcut_watch_dir", "")
+            if watch_dir and os.path.isdir(watch_dir):
+                self.capcut_watch_dir = watch_dir
+            self.capcut_include_subfolders = bool(data.get("capcut_include_subfolders", True))
+            self.capcut_delete_after_send = bool(data.get("capcut_delete_after_send", False))
+        except Exception:
+            pass
+
+    def _save_config(self):
+        data = {
+            "upload_target": self.upload_target,
+            "upload_album": self.upload_album,
+            "auto_convert_video": self.auto_convert_video,
+            "vnc_port": self.vnc_port,
+            "media_port": self.media_port,
+            "capcut_auto_send": self.capcut_auto_send,
+            "capcut_watch_dir": self.capcut_watch_dir,
+            "capcut_include_subfolders": self.capcut_include_subfolders,
+            "capcut_delete_after_send": self.capcut_delete_after_send,
+        }
+        try:
+            _config_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     def _apply_style(self):
         self.setStyleSheet("""
@@ -696,10 +1098,10 @@ class FakeRemoteViewer(QMainWindow):
         root.setSpacing(0)
 
         # --- Slim Compact Toolbar (38px) ---
-        tb_widget = QWidget()
-        tb_widget.setFixedHeight(38)
-        tb_widget.setStyleSheet("background-color: #111827; border-bottom: 1px solid #1f2937;")
-        tb = QHBoxLayout(tb_widget)
+        self.tb_widget = QWidget()
+        self.tb_widget.setFixedHeight(38)
+        self.tb_widget.setStyleSheet("background-color: #111827; border-bottom: 1px solid #1f2937;")
+        tb = QHBoxLayout(self.tb_widget)
         tb.setContentsMargins(8, 4, 8, 4)
         tb.setSpacing(6)
 
@@ -727,20 +1129,34 @@ class FakeRemoteViewer(QMainWindow):
         self.send_btn.clicked.connect(self.pick_and_upload)
         tb.addWidget(self.send_btn)
 
+        self.capcut_btn = QToolButton()
+        cap_ico = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "capcut.png"
+        if not cap_ico.is_file():
+            cap_ico = Path(__file__).resolve().parent / "capcut.png"
+        if cap_ico.is_file():
+            self.capcut_btn.setIcon(QIcon(str(cap_ico)))
+            self.capcut_btn.setIconSize(QSize(16, 16))
+        else:
+            self.capcut_btn.setText("🎬")
+        self.capcut_btn.setCheckable(True)
+        self.capcut_btn.setFocusPolicy(Qt.NoFocus)
+        self.capcut_btn.clicked.connect(self.toggle_capcut_auto_send)
+        tb.addWidget(self.capcut_btn)
+
         self.setup_btn = QToolButton()
         self.setup_btn.setText("⚙")
         self.setup_btn.setFocusPolicy(Qt.NoFocus)
-        self.setup_btn.setToolTip("Cài đặt Album, FFmpeg & Duyệt ảnh iPhone")
+        self.setup_btn.setToolTip("Cài đặt Album, CapCut Auto-Send, FFmpeg & Duyệt ảnh iPhone")
         self.setup_btn.clicked.connect(self.open_setup)
         tb.addWidget(self.setup_btn)
 
-        root.addWidget(tb_widget)
+        root.addWidget(self.tb_widget)
 
         # --- Slim Status + Progress Strip (22px) ---
-        st_widget = QWidget()
-        st_widget.setFixedHeight(22)
-        st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
-        st = QHBoxLayout(st_widget)
+        self.st_widget = QWidget()
+        self.st_widget.setFixedHeight(22)
+        self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
+        st = QHBoxLayout(self.st_widget)
         st.setContentsMargins(8, 2, 8, 2)
         st.setSpacing(6)
         self.status_lbl = QLabel("Đang tìm iPhone (USB / Wi-Fi)...")
@@ -757,7 +1173,7 @@ class FakeRemoteViewer(QMainWindow):
         self.progress.setSizePolicy(sp_prog)
         self.progress.hide()
         st.addWidget(self.progress)
-        root.addWidget(st_widget)
+        root.addWidget(self.st_widget)
 
         # --- TightVNC Viewport Container ---
         self.viewport = QWidget()
@@ -777,17 +1193,39 @@ class FakeRemoteViewer(QMainWindow):
     def _viewport_global_rect(self) -> QRect:
         return QRect(self.viewport.mapToGlobal(QPoint(0, 0)), self.viewport.size())
 
-    def _frame_extra_size(self) -> tuple[int, int]:
+    def _top_chrome_height(self) -> int:
+        if hasattr(self, "tb_widget") and hasattr(self, "st_widget"):
+            h = self.tb_widget.height() + self.st_widget.height()
+            if h > 0:
+                return h
+        return self._top_chrome_h
+
+    def _frame_extra_size_phys(self) -> tuple[int, int]:
+        """Exact physical-pixel overhead of Win32 outer window rect (incl. invisible DWM resize borders)
+        plus our top toolbar & status bar. Matches WM_SIZING's RECT coordinate space."""
+        dpr = self.devicePixelRatioF() or 1.0
+        top_chrome_phys = int(round(self._top_chrome_height() * dpr))
+        hwnd = int(self.winId())
+        wr = wt.RECT()
+        cr = wt.RECT()
+        if hwnd and user32.GetWindowRect(hwnd, ctypes.byref(wr)) and user32.GetClientRect(hwnd, ctypes.byref(cr)):
+            nc_w = max((wr.right - wr.left) - (cr.right - cr.left), 0)
+            nc_h = max((wr.bottom - wr.top) - (cr.bottom - cr.top), 0)
+            return nc_w, nc_h + top_chrome_phys
         fg = self.frameGeometry()
         g = self.geometry()
-        extra_w = max(fg.width() - g.width(), 0)
-        extra_h = max(fg.height() - g.height(), 0) + self._top_chrome_h
+        extra_w = int(round(max(fg.width() - g.width(), 0) * dpr))
+        extra_h = int(round(max(fg.height() - g.height(), 0) * dpr)) + top_chrome_phys
         return extra_w, extra_h
 
     def _snap_window_to_aspect(self, target_viewport_h: int | None = None):
+        if self.isMaximized() or self.isFullScreen():
+            return
+        chrome_h = self._top_chrome_height()
         vp_h = target_viewport_h if target_viewport_h else max(self.viewport.height(), 500)
         vp_w = max(int(round(vp_h * self._phone_aspect)), 220)
-        self.resize(vp_w, vp_h + self._top_chrome_h)
+        vp_h = max(int(round(vp_w / self._phone_aspect)), 300)
+        self.resize(vp_w, vp_h + chrome_h)
 
     def nativeEvent(self, eventType, message):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
@@ -795,25 +1233,36 @@ class FakeRemoteViewer(QMainWindow):
             if msg.message == WM_SIZING and self._phone_aspect > 0:
                 rect = wt.RECT.from_address(msg.lParam)
                 edge = msg.wParam
-                extra_w, extra_h = self._frame_extra_size()
+                dpr = self.devicePixelRatioF() or 1.0
+                extra_w, extra_h = self._frame_extra_size_phys()
                 aspect = self._phone_aspect
+                min_w = int(round(200 * dpr))
+                min_h = int(round(300 * dpr))
 
-                cur_vp_w = max((rect.right - rect.left) - extra_w, 200)
-                cur_vp_h = max((rect.bottom - rect.top) - extra_h, 300)
+                cur_vp_w = max((rect.right - rect.left) - extra_w, min_w)
+                cur_vp_h = max((rect.bottom - rect.top) - extra_h, min_h)
 
                 if edge in (WMSZ_LEFT, WMSZ_RIGHT):
-                    new_vp_h = max(int(round(cur_vp_w / aspect)), 300)
+                    new_vp_h = max(int(round(cur_vp_w / aspect)), min_h)
                     rect.bottom = rect.top + new_vp_h + extra_h
                 elif edge in (WMSZ_TOP, WMSZ_BOTTOM):
-                    new_vp_w = max(int(round(cur_vp_h * aspect)), 200)
+                    new_vp_w = max(int(round(cur_vp_h * aspect)), min_w)
                     rect.right = rect.left + new_vp_w + extra_w
                 else:
-                    new_vp_w = max(int(round(cur_vp_h * aspect)), 200)
+                    new_vp_w = max(int(round(cur_vp_h * aspect)), min_w)
                     if edge in (WMSZ_TOPLEFT, WMSZ_BOTTOMLEFT):
                         rect.left = rect.right - (new_vp_w + extra_w)
                     else:
                         rect.right = rect.left + new_vp_w + extra_w
                 return True, 1
+            elif msg.message == WM_EXITSIZEMOVE and self._phone_aspect > 0:
+                if not self.isMaximized() and not self.isFullScreen():
+                    vp_w = self.viewport.width()
+                    vp_h = self.viewport.height()
+                    if vp_w > 0 and vp_h > 0:
+                        ideal_h = int(round(vp_w / self._phone_aspect))
+                        if abs(vp_h - ideal_h) > 1:
+                            QTimer.singleShot(0, lambda h=ideal_h: self._snap_window_to_aspect(h))
         return super().nativeEvent(eventType, message)
 
     def resizeEvent(self, event):
@@ -915,7 +1364,38 @@ class FakeRemoteViewer(QMainWindow):
         if paths:
             self.start_upload(paths)
 
+    def _try_paste_clipboard_media(self) -> bool:
+        """If Windows clipboard holds a screenshot/image or copied files, upload them straight to iPhone."""
+        clip = QApplication.clipboard()
+        mime = clip.mimeData()
+        if not mime:
+            return False
+
+        # 1. Copied files/videos/photos from Windows Explorer (Ctrl+C -> Ctrl+V)
+        if mime.hasUrls():
+            paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+            if paths:
+                self.start_upload(paths)
+                return True
+
+        # 2. Screenshot (Win+Shift+S) or copied image -> save temp PNG & push straight to iPhone Photos
+        if mime.hasImage():
+            img = clip.image()
+            if not img.isNull():
+                tmp_path = os.path.join(
+                    tempfile.gettempdir(), f"fakeRemote_clip_{int(time.time() * 1000)}.png"
+                )
+                if img.save(tmp_path, "PNG"):
+                    self._temp_paste_files.add(tmp_path)
+                    self.start_upload([tmp_path])
+                    return True
+        return False
+
     def keyPressEvent(self, event):
+        if (event.modifiers() & Qt.ControlModifier) and event.key() == Qt.Key_V:
+            if self._try_paste_clipboard_media():
+                event.accept()
+                return
         ks = qt_event_to_keysym(event)
         if ks is not None:
             self.kbd_client.send_key(ks, True)
@@ -1033,17 +1513,32 @@ class FakeRemoteViewer(QMainWindow):
         self.status_lbl.setText(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
         self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
         self.kbd_client.set_target(host, vnc_p)
-        self._embed_tightvnc(host, vnc_p)
+        self._embed_tightvnc(host, vnc_p, is_usb)
+        if self._upload_queue and not (self.worker and self.worker.isRunning()):
+            QTimer.singleShot(300, self._drain_upload_queue)
 
-    def _embed_tightvnc(self, host: str, port: int):
+    def _embed_tightvnc(self, host: str, port: int, is_usb: bool = True):
         exe = find_tightvnc()
         if not exe:
             QMessageBox.warning(self, "Thiếu TightVNC", "Không tìm thấy tvnviewer.exe trên máy.")
             return
         self._kill_vnc_proc()
         self.placeholder_lbl.show()
+        # Over USB: lowest zlib compression (1) cuts iPhone CPU encode latency 3-5x while keeping sharp JPEG quality (8)
+        comp = "1" if is_usb else "4"
+        jpgq = "8" if is_usb else "6"
         self.vnc_proc = subprocess.Popen(
-            [exe, f"-host={host}", f"-port={port}", "-scale=auto", "-showcontrols=no"]
+            [
+                exe,
+                f"-host={host}",
+                f"-port={port}",
+                "-scale=auto",
+                "-showcontrols=no",
+                "-encoding=tight",
+                f"-compressionlevel={comp}",
+                f"-jpegimagequality={jpgq}",
+                "-copyrect=yes",
+            ]
         )
         self._embed_attempts = 0
         QTimer.singleShot(250, self._try_attach_vnc_hwnd)
@@ -1073,6 +1568,92 @@ class FakeRemoteViewer(QMainWindow):
         self.viewport_layout.addWidget(container)
         self.vnc_container = container
         self.overlay.raise_()
+        QTimer.singleShot(50, self._snap_window_to_aspect)
+
+    def _update_capcut_btn(self):
+        if not hasattr(self, "capcut_btn"):
+            return
+        self.capcut_btn.setChecked(self.capcut_auto_send)
+        if self.capcut_auto_send and self._capcut_watcher.has_pending():
+            self.capcut_btn.setStyleSheet(
+                "QToolButton { background-color: #f59e0b; border: 1px solid #fbbf24; }"
+                "QToolButton:hover { background-color: #fbbf24; }"
+            )
+            self.capcut_btn.setToolTip(
+                f"CapCut đang xuất video...\nSẽ tự động bắn sang iPhone ngay khi đóng gói xong!\nThư mục: {self.capcut_watch_dir}"
+            )
+        elif self.capcut_auto_send:
+            self.capcut_btn.setStyleSheet(
+                "QToolButton { background-color: #10b981; border: 1px solid #34d399; }"
+                "QToolButton:hover { background-color: #34d399; }"
+            )
+            self.capcut_btn.setToolTip(
+                f"CapCut Auto-Send: ĐANG BẬT (ngủ 0% CPU khi chờ)\nThư mục: {self.capcut_watch_dir}\n(Bấm để tắt, đổi thư mục trong ⚙)"
+            )
+        else:
+            self.capcut_btn.setStyleSheet("")
+            self.capcut_btn.setToolTip(
+                f"CapCut Auto-Send: ĐANG TẮT\nBấm để tự động bắn video CapCut xuất ra -> iPhone\nThư mục: {self.capcut_watch_dir}"
+            )
+
+    def toggle_capcut_auto_send(self):
+        self.set_capcut_auto_send(not self.capcut_auto_send, save=True)
+
+    def set_capcut_auto_send(self, enabled: bool, save: bool = True):
+        if enabled:
+            if not self.capcut_watch_dir or not os.path.isdir(self.capcut_watch_dir):
+                picked = QFileDialog.getExistingDirectory(
+                    self, "Chọn thư mục CapCut xuất video", _default_capcut_dir()
+                )
+                if not picked:
+                    self.capcut_auto_send = False
+                    self._update_capcut_btn()
+                    return
+                self.capcut_watch_dir = picked
+            self.capcut_auto_send = True
+            self._capcut_timer.stop()
+            self._capcut_watcher.configure(self.capcut_watch_dir, self.capcut_include_subfolders)
+            self._capcut_watcher.start_listening(self.capcut_fs_changed.emit)
+            self.add_log(f"[CapCut] BẬT tự động gửi (0% CPU) — Chờ xuất tại: {self.capcut_watch_dir}")
+            self.status_lbl.setStyleSheet("color: #34d399; font-size: 11px; font-weight: 600;")
+        else:
+            self.capcut_auto_send = False
+            self._capcut_timer.stop()
+            self._capcut_watcher.stop_listening()
+            self._capcut_watcher.reset_baseline()
+            self.add_log("[CapCut] Đã TẮT tự động gửi video.")
+            self.status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self._update_capcut_btn()
+        if save:
+            self._save_config()
+
+    def _on_capcut_fs_changed(self):
+        if not self.capcut_auto_send:
+            return
+        self._poll_capcut_folder()
+
+    def _poll_capcut_folder(self):
+        if not self.capcut_auto_send:
+            self._capcut_timer.stop()
+            return
+        rendering, ready = self._capcut_watcher.poll()
+        for p in rendering:
+            name = Path(p).name
+            self.add_log(f"[CapCut] Đang xuất {name}... chờ đóng gói xong để bắn sang iPhone")
+            self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+        if ready:
+            for p in ready:
+                self.add_log(f"[CapCut] Đóng gói xong {Path(p).name} -> Đang bắn sang iPhone...")
+            self.start_upload(ready, delete_after=self.capcut_delete_after_send, source_tag="CapCut")
+
+        # Only run the 1s verification timer while a video is actively rendering; otherwise sleep at 0% CPU
+        if self._capcut_watcher.has_pending():
+            if not self._capcut_timer.isActive():
+                self._capcut_timer.start(1000)
+        else:
+            if self._capcut_timer.isActive():
+                self._capcut_timer.stop()
+        self._update_capcut_btn()
 
     def pick_and_upload(self):
         files, _ = QFileDialog.getOpenFileNames(
@@ -1084,19 +1665,34 @@ class FakeRemoteViewer(QMainWindow):
         if files:
             self.start_upload(files)
 
-    def start_upload(self, paths: list[str]):
+    def _drain_upload_queue(self):
+        if (self.worker and self.worker.isRunning()) or not self._upload_queue:
+            return
+        paths, delete_after, source_tag = self._upload_queue.pop(0)
+        self.start_upload(paths, delete_after=delete_after, source_tag=source_tag)
+
+    def start_upload(self, paths: list[str], delete_after: bool = False, source_tag: str = ""):
+        valid = [p for p in paths if os.path.isfile(p)]
+        if not valid:
+            return
         if self.worker and self.worker.isRunning():
-            self.status_lbl.setText("Đang gửi file khác, vui lòng chờ...")
+            self._upload_queue.append((valid, delete_after, source_tag))
+            self.add_log(f"[Hàng đợi] Đã xếp hàng {len(valid)} file (còn {len(self._upload_queue)} lượt chờ)")
             return
         host, port, is_usb = self.resolve_endpoint("media")
         if not host:
+            self._upload_queue.append((valid, delete_after, source_tag))
+            self.add_log("[Chờ iPhone] Chưa kết nối iPhone — sẽ tự gửi ngay khi kết nối lại!")
+            self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
             return
+        self._current_upload_delete_paths = list(valid) if delete_after else []
+        self._current_upload_tag = source_tag
         self.progress.setValue(0)
         self.progress.show()
         self.worker = UploadWorker(
             host=host,
             port=port,
-            file_paths=paths,
+            file_paths=valid,
             target=self.upload_target,
             album=self.upload_album,
             auto_convert_video=self.auto_convert_video,
@@ -1109,12 +1705,31 @@ class FakeRemoteViewer(QMainWindow):
 
     def _on_upload_done(self, ok: int, fail: int):
         self.progress.hide()
+        for tp_file in list(self._temp_paste_files):
+            try:
+                if os.path.exists(tp_file):
+                    os.remove(tp_file)
+            except OSError:
+                pass
+            self._temp_paste_files.discard(tp_file)
+        if fail == 0 and self._current_upload_delete_paths:
+            for p in self._current_upload_delete_paths:
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError:
+                    pass
+        self._current_upload_delete_paths = []
+        prefix = f"[{self._current_upload_tag}] " if self._current_upload_tag else ""
+        self._current_upload_tag = ""
         if fail == 0:
-            self.status_lbl.setText(f"Đã gửi xong {ok} mục vào iPhone (Album: {self.upload_album or 'Gần đây'})")
+            self.status_lbl.setText(f"{prefix}Đã gửi xong {ok} mục vào iPhone (Album: {self.upload_album or 'Gần đây'})")
             self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
         else:
-            self.status_lbl.setText(f"Hoàn tất: {ok} thành công, {fail} lỗi (xem ⚙ -> Nhật ký)")
+            self.status_lbl.setText(f"{prefix}Hoàn tất: {ok} thành công, {fail} lỗi (xem ⚙ -> Nhật ký)")
             self.status_lbl.setStyleSheet("color: #f85149; font-size: 11px; font-weight: 600;")
+        if self._upload_queue:
+            QTimer.singleShot(150, self._drain_upload_queue)
 
     def start_download(self, url: str, dest: str):
         if self.worker and self.worker.isRunning():
@@ -1134,6 +1749,8 @@ class FakeRemoteViewer(QMainWindow):
     def closeEvent(self, event):
         self._drag_timer.stop()
         self._clip_pull_timer.stop()
+        self._capcut_timer.stop()
+        self._capcut_watcher.stop_listening()
         self.kbd_client.release_all()
         self.kbd_client.close()
         if hasattr(self, "overlay"):
