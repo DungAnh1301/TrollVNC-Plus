@@ -15,7 +15,18 @@ from pathlib import Path
 
 import requests
 from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QSize, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QWindow, QCursor, QIcon
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDropEvent,
+    QWindow,
+    QCursor,
+    QIcon,
+    QPixmap,
+    QPainter,
+    QColor,
+    QPen,
+    QGuiApplication,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -613,6 +624,155 @@ class CapCutFolderWatcher:
         return rendering, ready
 
 
+def _make_qr_icon() -> QIcon:
+    """Draw a crisp 24x24 QR-code toolbar icon with zero external assets."""
+    pm = QPixmap(24, 24)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    fg = QColor("#e2e8f0")
+    p.setPen(Qt.NoPen)
+    p.setBrush(fg)
+
+    def _finder(x: int, y: int):
+        p.fillRect(x, y, 7, 7, fg)
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        p.fillRect(x + 1, y + 1, 5, 5, Qt.transparent)
+        p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        p.fillRect(x + 2, y + 2, 3, 3, fg)
+
+    _finder(2, 2)
+    _finder(15, 2)
+    _finder(2, 15)
+    # Data modules
+    for mx, my in (
+        (11, 3), (11, 7), (11, 11), (11, 15), (11, 19),
+        (3, 11), (7, 11), (15, 11), (19, 11),
+        (15, 15), (19, 15), (17, 17), (15, 19), (19, 19),
+    ):
+        p.fillRect(mx, my, 2, 2, fg)
+    p.end()
+    return QIcon(pm)
+
+
+class ScreenSnipOverlay(QWidget):
+    """Full-desktop snipping overlay: drag-select any QR code or image on PC -> shoot straight to iPhone Photos."""
+
+    captured = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(
+            None,
+            Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool,
+        )
+        self.setCursor(Qt.CrossCursor)
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self._bg: QPixmap | None = None
+        self._vrect = QRect()
+        self._origin: QPoint | None = None
+        self._current: QPoint | None = None
+
+    def start_snip(self):
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        self._vrect = screen.virtualGeometry()
+        self._bg = screen.grabWindow(
+            0, self._vrect.x(), self._vrect.y(), self._vrect.width(), self._vrect.height()
+        )
+        self._origin = None
+        self._current = None
+        self.setGeometry(self._vrect)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _selection_rect(self) -> QRect:
+        if self._origin is None or self._current is None:
+            return QRect()
+        return QRect(self._origin, self._current).normalized()
+
+    def paintEvent(self, event):
+        if self._bg is None:
+            return
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self._bg)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 115))
+
+        sel = self._selection_rect()
+        if sel.width() > 2 and sel.height() > 2:
+            dpr = self._bg.devicePixelRatio() or 1.0
+            src = QRect(
+                int(round(sel.x() * dpr)),
+                int(round(sel.y() * dpr)),
+                int(round(sel.width() * dpr)),
+                int(round(sel.height() * dpr)),
+            )
+            p.drawPixmap(sel, self._bg, src)
+            p.setPen(QPen(QColor("#10b981"), 2))
+            p.drawRect(sel)
+            # Compact dimension label
+            dim_txt = f"{sel.width()} × {sel.height()}"
+            tx = sel.x()
+            ty = sel.y() - 22 if sel.y() > 28 else sel.bottom() + 6
+            p.fillRect(tx, ty, 82, 18, QColor(15, 23, 42, 220))
+            p.setPen(QColor("#34d399"))
+            p.drawText(tx + 6, ty + 13, dim_txt)
+
+        # Floating top hint banner
+        hint = "Kéo khoanh vùng QR / Ảnh để bắn thẳng vào Album Ảnh iPhone   •   ESC hoặc chuột phải để hủy"
+        fm = p.fontMetrics()
+        bw = fm.horizontalAdvance(hint) + 28
+        bx = (self.width() - bw) // 2
+        p.fillRect(bx, 18, bw, 28, QColor(15, 23, 42, 225))
+        p.setPen(QPen(QColor("#10b981"), 1))
+        p.drawRect(bx, 18, bw, 28)
+        p.setPen(QColor("#f1f5f9"))
+        p.drawText(bx + 14, 36, hint)
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.hide()
+            return
+        if event.button() == Qt.LeftButton:
+            self._origin = event.position().toPoint()
+            self._current = self._origin
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._origin is not None:
+            self._current = event.position().toPoint()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or self._origin is None or self._bg is None:
+            return
+        sel = self._selection_rect()
+        self.hide()
+        if sel.width() < 10 or sel.height() < 10:
+            return
+        dpr = self._bg.devicePixelRatio() or 1.0
+        src = QRect(
+            int(round(sel.x() * dpr)),
+            int(round(sel.y() * dpr)),
+            int(round(sel.width() * dpr)),
+            int(round(sel.height() * dpr)),
+        )
+        cropped = self._bg.copy(src)
+        tmp_path = os.path.join(
+            tempfile.gettempdir(), f"fakeRemote_qr_{int(time.time() * 1000)}.png"
+        )
+        if cropped.save(tmp_path, "PNG"):
+            self.captured.emit(tmp_path)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.hide()
+            return
+        super().keyPressEvent(event)
+
+
 # ---------------------------------------------------------------------------
 # UI Components
 # ---------------------------------------------------------------------------
@@ -1138,6 +1298,20 @@ class FakeRemoteViewer(QMainWindow):
         self.send_btn.clicked.connect(self.pick_and_upload)
         tb.addWidget(self.send_btn)
 
+        self.qr_btn = QToolButton()
+        self.qr_btn.setIcon(_make_qr_icon())
+        self.qr_btn.setIconSize(QSize(16, 16))
+        self.qr_btn.setFocusPolicy(Qt.NoFocus)
+        self.qr_btn.setToolTip(
+            "Chụp nhanh QR / Ảnh gửi sang iPhone\n"
+            "• Chuột trái: Khoanh vùng QR/Ảnh trên PC → bắn thẳng vào Album Ảnh iPhone\n"
+            "• Chuột phải: Chụp màn hình iPhone → copy vào Clipboard PC"
+        )
+        self.qr_btn.clicked.connect(self.start_qr_snip)
+        self.qr_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.qr_btn.customContextMenuRequested.connect(self.capture_iphone_screen_to_clipboard)
+        tb.addWidget(self.qr_btn)
+
         self.capcut_btn = QToolButton()
         cap_ico = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "capcut.png"
         if not cap_ico.is_file():
@@ -1198,6 +1372,10 @@ class FakeRemoteViewer(QMainWindow):
         # Top-level translucent Drop Overlay
         self.overlay = DropOverlay(self)
         self.overlay.files_dropped.connect(self.start_upload)
+
+        # Full-desktop QR / Image Snip Overlay
+        self.snip_overlay = ScreenSnipOverlay(self)
+        self.snip_overlay.captured.connect(self._on_qr_snipped)
 
     def _viewport_global_rect(self) -> QRect:
         return QRect(self.viewport.mapToGlobal(QPoint(0, 0)), self.viewport.size())
@@ -1681,6 +1859,25 @@ class FakeRemoteViewer(QMainWindow):
                 self._capcut_timer.stop()
         self._update_capcut_btn()
 
+    def start_qr_snip(self):
+        self.snip_overlay.start_snip()
+
+    def _on_qr_snipped(self, tmp_path: str):
+        self._temp_paste_files.add(tmp_path)
+        self.add_log("[QR] Đã chụp vùng QR/Ảnh -> Đang bắn thẳng vào Album Ảnh iPhone...")
+        self.start_upload([tmp_path], source_tag="QR")
+
+    def capture_iphone_screen_to_clipboard(self, _pos=None):
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        vp_rect = self._viewport_global_rect()
+        pm = screen.grabWindow(0, vp_rect.x(), vp_rect.y(), vp_rect.width(), vp_rect.height())
+        if not pm.isNull():
+            QApplication.clipboard().setPixmap(pm)
+            self.add_log("[QR] Đã chụp màn hình iPhone -> Copy vào Clipboard PC!")
+            self.status_lbl.setStyleSheet("color: #34d399; font-size: 11px; font-weight: 600;")
+
     def pick_and_upload(self):
         files, _ = QFileDialog.getOpenFileNames(
             self,
@@ -1781,6 +1978,8 @@ class FakeRemoteViewer(QMainWindow):
         self.kbd_client.close()
         if hasattr(self, "overlay"):
             self.overlay.close()
+        if hasattr(self, "snip_overlay"):
+            self.snip_overlay.close()
         self._kill_vnc_proc()
         self._clear_usb_forwarders()
         super().closeEvent(event)
