@@ -53,6 +53,15 @@ from trollvnc_plus import (
 )
 
 user32 = ctypes.windll.user32
+user32.WindowFromPoint.argtypes = [wt.POINT]
+user32.WindowFromPoint.restype = wt.HWND
+user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+user32.GetAncestor.restype = wt.HWND
+user32.IsIconic.argtypes = [wt.HWND]
+user32.IsIconic.restype = wt.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+user32.GetCursorPos.restype = wt.BOOL
+GA_ROOT = 2
 kernel32 = ctypes.windll.kernel32
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
@@ -1335,16 +1344,33 @@ class FakeRemoteViewer(QMainWindow):
             self._suppress_pc_clip_event = False
 
     def _poll_external_drag(self):
-        lbtn_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
-        global_pos = QCursor.pos()
-        vp_rect = self._viewport_global_rect()
-        inside = vp_rect.contains(global_pos)
+        my_hwnd = int(self.winId())
+        if not self.isVisible() or self.isMinimized() or user32.IsIconic(my_hwnd):
+            self._dragging_from_outside = False
+            if self.overlay.isVisible():
+                self.overlay.hide()
+            return
 
+        lbtn_down = bool(user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
         if not lbtn_down:
             self._dragging_from_outside = False
             if self.overlay.isVisible():
                 self.overlay.hide()
             return
+
+        global_pos = QCursor.pos()
+        vp_rect = self._viewport_global_rect()
+        inside = vp_rect.contains(global_pos)
+
+        # Only show DropOverlay when fakeRemote is actually visible under the cursor (not covered by another app)
+        if inside:
+            pt = wt.POINT()
+            user32.GetCursorPos(ctypes.byref(pt))
+            hit_hwnd = user32.WindowFromPoint(pt)
+            root_hwnd = user32.GetAncestor(hit_hwnd, GA_ROOT) if hit_hwnd else 0
+            overlay_hwnd = int(self.overlay.winId()) if self.overlay.isVisible() else 0
+            if root_hwnd not in (my_hwnd, overlay_hwnd):
+                inside = False
 
         if not inside:
             self._dragging_from_outside = True
