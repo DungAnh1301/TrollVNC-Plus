@@ -26,6 +26,7 @@ from PySide6.QtGui import (
     QColor,
     QPen,
     QGuiApplication,
+    QKeySequence,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -50,6 +51,7 @@ from PySide6.QtWidgets import (
     QToolButton,
     QSizePolicy,
     QFrame,
+    QKeySequenceEdit,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,7 +79,20 @@ user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.GetCursorPos.restype = wt.BOOL
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wt.HWND
+user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+user32.RegisterHotKey.restype = wt.BOOL
+user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+user32.UnregisterHotKey.restype = wt.BOOL
 GA_ROOT = 2
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+MOD_NOREPEAT = 0x4000
+HOTKEY_ID_QR = 9001
+HOTKEY_ID_CAPCUT = 9002
+HOTKEY_ID_SHOT = 9003
 kernel32 = ctypes.windll.kernel32
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
@@ -635,6 +650,50 @@ class CapCutFolderWatcher:
         return rendering, ready
 
 
+_SPECIAL_VK_MAP = {
+    "SPACE": 0x20, "INS": 0x2D, "INSERT": 0x2D, "DEL": 0x2E, "DELETE": 0x2E,
+    "HOME": 0x24, "END": 0x23, "PGUP": 0x21, "PAGEUP": 0x21, "PGDOWN": 0x22, "PAGEDOWN": 0x22,
+    "UP": 0x26, "DOWN": 0x28, "LEFT": 0x25, "RIGHT": 0x27, "TAB": 0x09,
+    "RETURN": 0x0D, "ENTER": 0x0D, "BACKSPACE": 0x08, "PRINT": 0x2C,
+    "`": 0xC0, "-": 0xBD, "=": 0xBB, "[": 0xDB, "]": 0xDD, ";": 0xBA,
+    "'": 0xDE, ",": 0xBC, ".": 0xBE, "/": 0xBF, "\\": 0xDC,
+}
+
+
+def _parse_hotkey_win32(seq_str: str) -> tuple[int, int] | None:
+    """Convert a Qt shortcut string like 'F8', 'F1', or 'Ctrl+Shift+Q' into Win32 (modifiers, vk)."""
+    s = (seq_str or "").strip()
+    if not s:
+        return None
+    parts = [p.strip() for p in s.split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = MOD_NOREPEAT
+    key_tok = parts[-1].upper()
+    for p in parts[:-1]:
+        u = p.upper()
+        if u in ("CTRL", "CONTROL"):
+            mods |= MOD_CONTROL
+        elif u == "ALT":
+            mods |= MOD_ALT
+        elif u == "SHIFT":
+            mods |= MOD_SHIFT
+        elif u in ("META", "WIN", "SUPER"):
+            mods |= MOD_WIN
+    vk = 0
+    if len(key_tok) == 1 and ("A" <= key_tok <= "Z" or "0" <= key_tok <= "9"):
+        vk = ord(key_tok)
+    elif key_tok.startswith("F") and key_tok[1:].isdigit():
+        fn = int(key_tok[1:])
+        if 1 <= fn <= 24:
+            vk = 0x70 + (fn - 1)
+    elif key_tok in _SPECIAL_VK_MAP:
+        vk = _SPECIAL_VK_MAP[key_tok]
+    if vk == 0:
+        return None
+    return mods, vk
+
+
 def _make_qr_icon() -> QIcon:
     """Draw a crisp 24x24 QR-code toolbar icon with zero external assets."""
     pm = QPixmap(24, 24)
@@ -854,7 +913,7 @@ class SetupDialog(QDialog):
         super().__init__(parent)
         self.viewer = parent
         self.setWindowTitle("Cài đặt fakeRemote & Trình duyệt iPhone")
-        self.resize(560, 560)
+        self.resize(560, 640)
         self.setStyleSheet(parent.styleSheet())
 
         root = QVBoxLayout(self)
@@ -928,6 +987,36 @@ class SetupDialog(QDialog):
         sep2.setFrameShape(QFrame.HLine)
         sep2.setStyleSheet("color: #1f2937; margin: 4px 0;")
         cfg.addWidget(sep2)
+
+        hk_title = QLabel("⌨ Phím tắt toàn cục (hỗ trợ 1 phím F1–F12 hoặc tổ hợp phím)")
+        hk_title.setStyleSheet("color: #38bdf8; font-weight: 700; font-size: 12px;")
+        cfg.addWidget(hk_title)
+
+        def _make_hk_row(label_text: str, current_seq: str) -> QKeySequenceEdit:
+            row = QHBoxLayout()
+            lbl = QLabel(label_text)
+            lbl.setMinimumWidth(210)
+            row.addWidget(lbl)
+            ed = QKeySequenceEdit(QKeySequence(current_seq))
+            if hasattr(ed, "setMaximumSequenceLength"):
+                ed.setMaximumSequenceLength(1)
+            row.addWidget(ed, 1)
+            clr = QToolButton()
+            clr.setText("✕")
+            clr.setToolTip("Xóa phím tắt này")
+            clr.clicked.connect(ed.clear)
+            row.addWidget(clr)
+            cfg.addLayout(row)
+            return ed
+
+        self.hk_qr_edit = _make_hk_row("Chụp QR / Ảnh gửi sang iPhone:", parent.hotkey_qr)
+        self.hk_capcut_edit = _make_hk_row("Bật / Tắt CapCut Auto-Send:", parent.hotkey_capcut)
+        self.hk_shot_edit = _make_hk_row("Chụp màn hình iPhone → PC:", parent.hotkey_shot)
+
+        sep3 = QFrame()
+        sep3.setFrameShape(QFrame.HLine)
+        sep3.setStyleSheet("color: #1f2937; margin: 4px 0;")
+        cfg.addWidget(sep3)
 
         r3 = QHBoxLayout()
         r3.addWidget(QLabel("Port VNC:"))
@@ -1012,6 +1101,9 @@ class SetupDialog(QDialog):
         self.viewer.capcut_watch_dir = self.capcut_dir_edit.text().strip() or _default_capcut_dir()
         self.viewer.capcut_include_subfolders = self.capcut_sub_chk.isChecked()
         self.viewer.capcut_delete_after_send = self.capcut_del_chk.isChecked()
+        self.viewer.hotkey_qr = self.hk_qr_edit.keySequence().toString(QKeySequence.PortableText)
+        self.viewer.hotkey_capcut = self.hk_capcut_edit.keySequence().toString(QKeySequence.PortableText)
+        self.viewer.hotkey_shot = self.hk_shot_edit.keySequence().toString(QKeySequence.PortableText)
         self.viewer.set_capcut_auto_send(self.capcut_chk.isChecked(), save=False)
         self.viewer._save_config()
         self.viewer.add_log(
@@ -1093,6 +1185,10 @@ class FakeRemoteViewer(QMainWindow):
         self.capcut_watch_dir = _default_capcut_dir()
         self.capcut_include_subfolders = True
         self.capcut_delete_after_send = False
+        self.hotkey_qr = "F8"
+        self.hotkey_capcut = "F9"
+        self.hotkey_shot = "F10"
+        self._registered_hotkey_ids: set[int] = set()
         self.cached_albums: list[str] = []
         self.logs: list[str] = []
 
@@ -1159,6 +1255,7 @@ class FakeRemoteViewer(QMainWindow):
             self.set_capcut_auto_send(True, save=False)
         else:
             self._update_capcut_btn()
+        QTimer.singleShot(150, self._register_global_hotkeys)
 
         self.scan_devices()
 
@@ -1187,6 +1284,12 @@ class FakeRemoteViewer(QMainWindow):
                 self._saved_vp_h = svh
             if "win_x" in data and "win_y" in data:
                 self._saved_win_pos = (int(data["win_x"]), int(data["win_y"]))
+            if "hotkey_qr" in data:
+                self.hotkey_qr = str(data.get("hotkey_qr", ""))
+            if "hotkey_capcut" in data:
+                self.hotkey_capcut = str(data.get("hotkey_capcut", ""))
+            if "hotkey_shot" in data:
+                self.hotkey_shot = str(data.get("hotkey_shot", ""))
         except Exception:
             pass
 
@@ -1203,6 +1306,9 @@ class FakeRemoteViewer(QMainWindow):
             "capcut_delete_after_send": self.capcut_delete_after_send,
             "conn_mode": self._conn_mode,
             "saved_vp_h": self._saved_vp_h,
+            "hotkey_qr": self.hotkey_qr,
+            "hotkey_capcut": self.hotkey_capcut,
+            "hotkey_shot": self.hotkey_shot,
         }
         if self._saved_win_pos is not None:
             data["win_x"], data["win_y"] = self._saved_win_pos
@@ -1210,6 +1316,45 @@ class FakeRemoteViewer(QMainWindow):
             _config_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+    def _unregister_global_hotkeys(self):
+        hwnd = int(self.winId())
+        for hk_id in list(self._registered_hotkey_ids):
+            try:
+                user32.UnregisterHotKey(hwnd, hk_id)
+            except Exception:
+                pass
+        self._registered_hotkey_ids.clear()
+
+    def _register_global_hotkeys(self):
+        self._unregister_global_hotkeys()
+        hwnd = int(self.winId())
+        if not hwnd:
+            return
+        for hk_id, seq_str in (
+            (HOTKEY_ID_QR, self.hotkey_qr),
+            (HOTKEY_ID_CAPCUT, self.hotkey_capcut),
+            (HOTKEY_ID_SHOT, self.hotkey_shot),
+        ):
+            parsed = _parse_hotkey_win32(seq_str)
+            if not parsed:
+                continue
+            mods, vk = parsed
+            if user32.RegisterHotKey(hwnd, hk_id, mods, vk):
+                self._registered_hotkey_ids.add(hk_id)
+        self._update_qr_btn_tooltip()
+        self._update_capcut_btn()
+
+    def _update_qr_btn_tooltip(self):
+        if not hasattr(self, "qr_btn"):
+            return
+        qr_hk = f" ({self.hotkey_qr})" if self.hotkey_qr else ""
+        shot_hk = f" ({self.hotkey_shot})" if self.hotkey_shot else ""
+        self.qr_btn.setToolTip(
+            f"Chụp nhanh QR / Ảnh gửi sang iPhone\n"
+            f"• Chuột trái{qr_hk}: Khoanh vùng QR/Ảnh trên PC → bắn thẳng vào Album Ảnh iPhone\n"
+            f"• Chuột phải{shot_hk}: Chụp màn hình iPhone → copy vào Clipboard PC"
+        )
 
     def _remember_window_geometry(self):
         if self.isMinimized() or self.isMaximized() or self.isFullScreen():
@@ -1522,6 +1667,18 @@ class FakeRemoteViewer(QMainWindow):
                     else:
                         rect.bottom = rect.top + new_vp_h + extra_h
                 return True, 1
+            elif msg.message == WM_HOTKEY:
+                self.viewport.release_modifiers()
+                hk_id = int(msg.wParam)
+                if hk_id == HOTKEY_ID_QR:
+                    QTimer.singleShot(0, self.start_qr_snip)
+                    return True, 1
+                elif hk_id == HOTKEY_ID_CAPCUT:
+                    QTimer.singleShot(0, self.toggle_capcut_auto_send)
+                    return True, 1
+                elif hk_id == HOTKEY_ID_SHOT:
+                    QTimer.singleShot(0, self.capture_iphone_screen_to_clipboard)
+                    return True, 1
             elif msg.message == WM_EXITSIZEMOVE and self._phone_aspect > 0:
                 if not self.isMinimized() and not self.isMaximized() and not self.isFullScreen():
                     vp_w = self.viewport.width()
@@ -2119,10 +2276,15 @@ class FakeRemoteViewer(QMainWindow):
 
     def open_setup(self):
         self.viewport.release_modifiers()
-        dlg = SetupDialog(self)
-        dlg.exec()
+        self._unregister_global_hotkeys()
+        try:
+            dlg = SetupDialog(self)
+            dlg.exec()
+        finally:
+            self._register_global_hotkeys()
 
     def closeEvent(self, event):
+        self._unregister_global_hotkeys()
         self._remember_window_geometry()
         self._closing = True
         self._clip_pull_timer.stop()

@@ -148,6 +148,15 @@ class NativeRFBClient:
         with self._fb_lock:
             return self._fb.copy() if self._fb is not None else None
 
+    def draw_into(self, painter: QPainter, target_rect: QRect) -> bool:
+        """Zero-copy render of current framebuffer directly into QPainter (avoids 4MB copy every frame)."""
+        with self._fb_lock:
+            if self._fb is None or self._fb.isNull():
+                return False
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.drawImage(target_rect, self._fb)
+            return True
+
     def start(self, host: str, port: int, is_usb: bool = True):
         self.stop()
         self._stop.clear()
@@ -335,9 +344,9 @@ class NativeRFBClient:
                         else:
                             raise ConnectionError(f"Unsupported RFB encoding: {enc}")
 
-                    self._on_frame()
-                    # Pipeline next incremental update immediately
+                    # Pipeline next incremental update BEFORE notifying UI so iPhone encodes next frame in parallel
                     self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
+                    self._on_frame()
 
                 elif mtype == 1:  # SetColorMapEntries
                     _recv_exact(sock, 3)
@@ -473,6 +482,7 @@ class NativeVNCViewport(QWidget):
         self._dragging_files = False
         self._placeholder_text = "Đang kết nối fakeRemote...\n\nGõ full bàn phím & kéo thả Ảnh / Video thẳng vào đây!"
         self._has_frame = False
+        self._paint_pending = False
 
     def connect_to(self, host: str, port: int, is_usb: bool = True):
         self._has_frame = False
@@ -498,7 +508,9 @@ class NativeVNCViewport(QWidget):
 
     def _on_frame_ready(self):
         self._has_frame = True
-        self.update()
+        if not self._paint_pending:
+            self._paint_pending = True
+            self.update()
 
     def _image_draw_rect(self) -> QRect:
         fw, fh = self._client.fb_size
@@ -522,13 +534,11 @@ class NativeVNCViewport(QWidget):
         return max(0, min(fx, fw - 1)), max(0, min(fy, fh - 1))
 
     def paintEvent(self, event):
+        self._paint_pending = False
         p = QPainter(self)
         p.fillRect(self.rect(), QColor("#000000"))
-        img = self._client.snapshot_image() if self._has_frame else None
-        if img is not None and not img.isNull():
-            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            p.drawImage(self._image_draw_rect(), img)
-        else:
+        drew = self._client.draw_into(p, self._image_draw_rect()) if self._has_frame else False
+        if not drew:
             p.setPen(QColor("#8b949e"))
             p.drawText(self.rect(), Qt.AlignCenter, self._placeholder_text)
 
