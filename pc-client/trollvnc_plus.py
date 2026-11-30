@@ -142,16 +142,6 @@ def usbmux_list_usb_devices() -> list[dict]:
         return []
 
 
-def _enable_tcp_keepalive(sock: socket.socket, idle_ms: int = 15000, interval_ms: int = 3000):
-    """Enable OS-level TCP KeepAlive so idle USB tunnels detect silent drops instead of freezing."""
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        if hasattr(socket, "SIO_KEEPALIVE_VALS"):
-            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle_ms, interval_ms))
-    except OSError:
-        pass
-
-
 def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0) -> socket.socket:
     s, resp = _usbmux_rpc(
         {
@@ -172,7 +162,6 @@ def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0
         s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
     except OSError:
         pass
-    _enable_tcp_keepalive(s)
     return s
 
 
@@ -185,8 +174,6 @@ class USBPortForwarder:
         self.remote_port = remote_port
         self.rfb_fix_ctrl = rfb_fix_ctrl
         self._stop = threading.Event()
-        self._active_lock = threading.Lock()
-        self._active_socks: set[socket.socket] = set()
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", 0))
@@ -319,7 +306,6 @@ class USBPortForwarder:
 
     def _handle_client(self, cfd: socket.socket):
         cfd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        _enable_tcp_keepalive(cfd)
         try:
             cfd.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
             cfd.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
@@ -348,9 +334,6 @@ class USBPortForwarder:
             if ufd is None:
                 cfd.close()
                 return
-        with self._active_lock:
-            self._active_socks.add(cfd)
-            self._active_socks.add(ufd)
         c2s = self._pipe_rfb_client_to_server if self.rfb_fix_ctrl else self._pipe
         t1 = threading.Thread(target=c2s, args=(cfd, ufd), daemon=True)
         t2 = threading.Thread(target=self._pipe, args=(ufd, cfd), daemon=True)
@@ -358,9 +341,6 @@ class USBPortForwarder:
         t2.start()
         t1.join()
         t2.join()
-        with self._active_lock:
-            self._active_socks.discard(cfd)
-            self._active_socks.discard(ufd)
         cfd.close()
         ufd.close()
 
@@ -380,14 +360,6 @@ class USBPortForwarder:
             self._srv.close()
         except OSError:
             pass
-        with self._active_lock:
-            socks = list(self._active_socks)
-            self._active_socks.clear()
-        for s in socks:
-            try:
-                s.close()
-            except OSError:
-                pass
 
 
 # ---------------------------------------------------------------------------

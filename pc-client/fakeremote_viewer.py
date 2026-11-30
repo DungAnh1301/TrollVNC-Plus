@@ -76,24 +76,10 @@ user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.GetCursorPos.restype = wt.BOOL
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wt.HWND
-user32.SetParent.argtypes = [wt.HWND, wt.HWND]
-user32.SetParent.restype = wt.HWND
-user32.MoveWindow.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.BOOL]
-user32.MoveWindow.restype = wt.BOOL
-user32.IsWindow.argtypes = [wt.HWND]
-user32.IsWindow.restype = wt.BOOL
-user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-user32.ShowWindow.restype = wt.BOOL
-user32.RedrawWindow.argtypes = [wt.HWND, wt.LPVOID, wt.HANDLE, wt.UINT]
-user32.RedrawWindow.restype = wt.BOOL
 GA_ROOT = 2
 kernel32 = ctypes.windll.kernel32
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
-WS_CHILD = 0x40000000
-WS_POPUP = 0x80000000
-WS_VISIBLE = 0x10000000
-WS_CLIPCHILDREN = 0x02000000
 WS_CAPTION = 0x00C00000
 WS_BORDER = 0x00800000
 WS_DLGFRAME = 0x00400000
@@ -109,11 +95,6 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
 SWP_FRAMECHANGED = 0x0020
-RDW_INVALIDATE = 0x0001
-RDW_ERASE = 0x0004
-RDW_ALLCHILDREN = 0x0080
-RDW_UPDATENOW = 0x0100
-RDW_FRAME = 0x0400
 VK_LBUTTON = 0x01
 WM_SIZING = 0x0214
 WM_EXITSIZEMOVE = 0x0232
@@ -130,7 +111,7 @@ WMSZ_BOTTOMRIGHT = 8
 def probe_rfb_aspect(host: str, port: int) -> float | None:
     """Quickly read iPhone framebuffer width/height via RFB ServerInit (<10ms over USB)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(0.6)
+    s.settimeout(1.0)
     try:
         s.connect((host, port))
         ver = s.recv(12)
@@ -161,7 +142,7 @@ def probe_rfb_aspect(host: str, port: int) -> float | None:
 
 
 def find_hwnd_for_pid(pid: int) -> int | None:
-    """Find the real TightVNC viewer window (TvnWindowClass) belonging to a given PID — never a dialog."""
+    """Find top-level visible window belonging to a given PID."""
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -171,22 +152,19 @@ def find_hwnd_for_pid(pid: int) -> int | None:
         proc_id = wt.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
         if proc_id.value == pid:
-            cls_buf = ctypes.create_unicode_buffer(128)
-            user32.GetClassNameW(hwnd, cls_buf, 128)
-            cls_name = cls_buf.value
-            if cls_name != "TvnWindowClass":
-                return True
             length = user32.GetWindowTextLengthW(hwnd)
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            found.append((hwnd, buf.value))
+            title = buf.value
+            if "TightVNC" in title or "fakeRemote" in title or "TrollVNC" in title or length > 0:
+                found.append((hwnd, title))
         return True
 
     user32.EnumWindows(enum_cb, 0)
     if not found:
         return None
     for hwnd, title in found:
-        if "TightVNC" in title or "fakeRemote" in title or "TrollVNC" in title:
+        if "TightVNC Viewer" in title:
             return hwnd
     return found[0][0]
 
@@ -1121,7 +1099,6 @@ class FakeRemoteViewer(QMainWindow):
         self.active_usb_device_id: int | None = None
         self.vnc_proc: subprocess.Popen | None = None
         self.vnc_container: QWidget | None = None
-        self._vnc_hwnd: int | None = None
         self.kbd_client = PersistentRFBKeyboard()
         self.worker = None
         self.scan_worker = None
@@ -1157,7 +1134,7 @@ class FakeRemoteViewer(QMainWindow):
         QApplication.clipboard().dataChanged.connect(self._on_pc_clipboard_changed)
         self._clip_pull_timer = QTimer(self)
         self._clip_pull_timer.timeout.connect(self._poll_ios_clipboard)
-        self._clip_pull_timer.start(2000)
+        self._clip_pull_timer.start(600)
 
         # Auto-reconnect ONLY to the exact locked device (never jumps to another iPhone or Wi-Fi)
         self._reconnect_timer = QTimer(self)
@@ -1178,7 +1155,6 @@ class FakeRemoteViewer(QMainWindow):
         else:
             self._update_capcut_btn()
 
-        self._force_reconnect_on_scan = False
         self.scan_devices()
 
     def _load_config(self):
@@ -1349,8 +1325,8 @@ class FakeRemoteViewer(QMainWindow):
         self.scan_btn = QToolButton()
         self.scan_btn.setText("↻")
         self.scan_btn.setFocusPolicy(Qt.NoFocus)
-        self.scan_btn.setToolTip("Kết nối lại / Quét lại thiết bị")
-        self.scan_btn.clicked.connect(self.reload_connection)
+        self.scan_btn.setToolTip("Quét lại USB & Wi-Fi")
+        self.scan_btn.clicked.connect(self.scan_devices)
         tb.addWidget(self.scan_btn)
 
         self.send_btn = QToolButton()
@@ -1420,9 +1396,8 @@ class FakeRemoteViewer(QMainWindow):
         st.addWidget(self.progress)
         root.addWidget(self.st_widget)
 
-        # --- TightVNC Viewport Container (native Win32 child HWND so SetParent never corrupts Qt toolbar) ---
+        # --- TightVNC Viewport Container ---
         self.viewport = QWidget()
-        self.viewport.setAttribute(Qt.WA_NativeWindow, True)
         self.viewport.setStyleSheet("background-color: #000000;")
         self.viewport_layout = QVBoxLayout(self.viewport)
         self.viewport_layout.setContentsMargins(0, 0, 0, 0)
@@ -1515,36 +1490,8 @@ class FakeRemoteViewer(QMainWindow):
                             QTimer.singleShot(0, lambda h=ideal_h: self._snap_window_to_aspect(h))
         return super().nativeEvent(eventType, message)
 
-    def _sync_vnc_hwnd_geometry(self):
-        """Keep the Win32 SetParent-embedded TightVNC viewport strictly matched to self.viewport."""
-        hwnd = self._vnc_hwnd
-        if not hwnd or not user32.IsWindow(hwnd) or self.isMinimized() or not self.isVisible():
-            return
-        vp_hwnd = int(self.viewport.winId())
-        cr = wt.RECT()
-        if vp_hwnd and user32.GetClientRect(vp_hwnd, ctypes.byref(cr)):
-            w = cr.right - cr.left
-            h = cr.bottom - cr.top
-            if w > 0 and h > 0:
-                user32.MoveWindow(hwnd, 0, 0, w, h, True)
-                user32.RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
-
-    def _restore_after_minimize(self):
-        if self.isMinimized() or not self.isVisible():
-            return
-        self._sync_vnc_hwnd_geometry()
-        if hasattr(self, "tb_widget"):
-            self.tb_widget.update()
-        if hasattr(self, "st_widget"):
-            self.st_widget.update()
-        self.update()
-        main_hwnd = int(self.winId())
-        if main_hwnd:
-            user32.RedrawWindow(main_hwnd, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW)
-
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._sync_vnc_hwnd_geometry()
         if hasattr(self, "overlay") and self.overlay.isVisible():
             self.overlay.setGeometry(self._viewport_global_rect())
 
@@ -1579,13 +1526,7 @@ class FakeRemoteViewer(QMainWindow):
         threading.Thread(target=_send, daemon=True).start()
 
     def _poll_ios_clipboard(self):
-        if self._clip_poll_busy or self._reconnect_busy:
-            return
-        if not self.isVisible() or self.isMinimized():
-            return
-        if self.scan_worker and self.scan_worker.isRunning():
-            return
-        if not self.vnc_proc or self.vnc_proc.poll() is not None:
+        if self._clip_poll_busy:
             return
         host, port, _ = self.resolve_endpoint("media")
         if not host:
@@ -1720,11 +1661,7 @@ class FakeRemoteViewer(QMainWindow):
             self.kbd_client.release_modifiers()
 
     def changeEvent(self, event):
-        if event.type() == QEvent.WindowStateChange:
-            if not self.isMinimized():
-                QTimer.singleShot(50, self._restore_after_minimize)
-                QTimer.singleShot(200, self._restore_after_minimize)
-        elif event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
             QTimer.singleShot(30, self._release_ios_modifiers_if_left)
         super().changeEvent(event)
 
@@ -1747,8 +1684,7 @@ class FakeRemoteViewer(QMainWindow):
         if self.active_usb_device_id == device_id and "media" in self.usb_forwarders:
             return
         self._clear_usb_forwarders()
-        # Raw zero-overhead 256KB pipe for silky-smooth swiping (keyboard goes via PersistentRFBKeyboard)
-        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=False, udid=udid)
+        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=True, udid=udid)
         self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port, udid=udid)
         self.active_usb_device_id = device_id
 
@@ -1785,13 +1721,6 @@ class FakeRemoteViewer(QMainWindow):
         self._clear_usb_forwarders()
         self.scan_devices()
 
-    def reload_connection(self):
-        """Hard-reset VNC viewer & USB tunnels (same as restarting the app) so Reload never leaves a black screen."""
-        self._kill_vnc_proc()
-        self._clear_usb_forwarders()
-        self._force_reconnect_on_scan = True
-        self.scan_devices()
-
     def scan_devices(self):
         if self.scan_worker and self.scan_worker.isRunning():
             return
@@ -1804,8 +1733,6 @@ class FakeRemoteViewer(QMainWindow):
 
     def _on_scan_done(self, devices: list):
         self.scan_btn.setEnabled(True)
-        force_reconn = self._force_reconnect_on_scan
-        self._force_reconnect_on_scan = False
         prev_key = self._locked_device.get("key") if self._locked_device else None
         self.dev_combo.clear()
         mode_lbl = "USB" if self._conn_mode == "usb" else "Wi-Fi"
@@ -1825,7 +1752,7 @@ class FakeRemoteViewer(QMainWindow):
             if matched_idx >= 0:
                 self.dev_combo.setCurrentIndex(matched_idx)
                 self._locked_device = devices[matched_idx]
-                if force_reconn or not self.vnc_proc or self.vnc_proc.poll() is not None:
+                if not self.vnc_proc or self.vnc_proc.poll() is not None:
                     self._connect_selected_device()
             else:
                 # Keep locked device waiting rather than switching to a different iPhone!
@@ -1846,31 +1773,17 @@ class FakeRemoteViewer(QMainWindow):
         dev = self.current_device()
         if dev:
             self._locked_device = dev
-            self._kill_vnc_proc()
-            self._clear_usb_forwarders()
             self._connect_selected_device()
 
     def _check_auto_reconnect(self):
-        """If the locked device dropped or its USB device_id changed, probe ONLY that exact device and reconnect."""
-        if not self._locked_device or self._reconnect_busy or self._force_reconnect_on_scan:
+        """If the locked device dropped, silently probe ONLY that exact device and reconnect when back."""
+        if not self._locked_device or self._reconnect_busy:
             return
-        if self.scan_worker and self.scan_worker.isRunning():
+        # Still alive?
+        if self.vnc_proc is not None and self.vnc_proc.poll() is None:
             return
         locked = dict(self._locked_device)
         if locked.get("mode") != self._conn_mode:
-            return
-
-        vnc_dead = (self.vnc_proc is None or self.vnc_proc.poll() is not None)
-        id_changed = False
-        if locked["mode"] == "usb":
-            target_udid = locked.get("udid")
-            for u in usbmux_list_usb_devices():
-                if u.get("udid") == target_udid:
-                    if u.get("device_id") != locked.get("device_id"):
-                        id_changed = True
-                    break
-
-        if not vnc_dead and not id_changed:
             return
 
         self._reconnect_busy = True
@@ -1917,53 +1830,30 @@ class FakeRemoteViewer(QMainWindow):
                 self.dev_combo.setItemData(i, dev)
                 self.dev_combo.setCurrentIndex(i)
                 break
-        self._kill_vnc_proc()
         self._clear_usb_forwarders()
         self._connect_selected_device()
 
     def _kill_vnc_proc(self):
-        if self._vnc_hwnd is not None:
-            hwnd = self._vnc_hwnd
-            self._vnc_hwnd = None
-            try:
-                if user32.IsWindow(hwnd):
-                    user32.ShowWindow(hwnd, 0)
-                    user32.SetParent(hwnd, 0)
-            except Exception:
-                pass
         if self.vnc_container is not None:
-            self.vnc_container.hide()
             self.viewport_layout.removeWidget(self.vnc_container)
-            self.vnc_container.setParent(None)
             self.vnc_container.deleteLater()
             self.vnc_container = None
         if self.vnc_proc is not None:
-            proc = self.vnc_proc
-            self.vnc_proc = None
             try:
-                proc.terminate()
-                proc.wait(timeout=0.8)
+                self.vnc_proc.terminate()
             except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=0.8)
-                except Exception:
-                    pass
+                pass
+            self.vnc_proc = None
 
     def _connect_selected_device(self):
         host, vnc_p, is_usb = self.resolve_endpoint("vnc")
         if not host:
             return
-        media_url = f"{self.media_base_url()}/api/albums"
-
-        def _fetch_albums():
-            try:
-                r = requests.get(media_url, timeout=2)
-                self.cached_albums = r.json().get("albums", [])
-            except Exception:
-                pass
-
-        threading.Thread(target=_fetch_albums, daemon=True).start()
+        try:
+            r = requests.get(f"{self.media_base_url()}/api/albums", timeout=2)
+            self.cached_albums = r.json().get("albums", [])
+        except Exception:
+            pass
 
         detected = probe_rfb_aspect(host, vnc_p)
         if detected and 0.3 < detected < 3.0:
@@ -2015,27 +1905,22 @@ class FakeRemoteViewer(QMainWindow):
                 QTimer.singleShot(200, self._try_attach_vnc_hwnd)
             return
 
-        # Embed TvnWindowClass via pure Win32 SetParent into self.viewport (immune to Qt6 QWindowContainer minimize black-screen bug)
-        vp_hwnd = int(self.viewport.winId())
-        vp_style = user32.GetWindowLongW(vp_hwnd, GWL_STYLE)
-        user32.SetWindowLongW(vp_hwnd, GWL_STYLE, vp_style | WS_CLIPCHILDREN)
-
         style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        style &= ~(WS_POPUP | WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
-        style |= (WS_CHILD | WS_VISIBLE)
+        style &= ~(WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
         user32.SetWindowLongW(hwnd, GWL_STYLE, style)
         exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         exstyle &= ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, exstyle)
-        user32.SetParent(hwnd, vp_hwnd)
         user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
 
-        self._vnc_hwnd = hwnd
+        qwin = QWindow.fromWinId(hwnd)
+        container = QWidget.createWindowContainer(qwin, self.viewport)
+        container.setFocusPolicy(Qt.NoFocus)  # Keep keyboard focus in FakeRemoteViewer for 0ms PersistentRFBKeyboard
         self.placeholder_lbl.hide()
-        self._sync_vnc_hwnd_geometry()
+        self.viewport_layout.addWidget(container)
+        self.vnc_container = container
         self.overlay.raise_()
         QTimer.singleShot(50, self._snap_window_to_aspect)
-        QTimer.singleShot(120, self._sync_vnc_hwnd_geometry)
 
     def _update_capcut_btn(self):
         if not hasattr(self, "capcut_btn"):
