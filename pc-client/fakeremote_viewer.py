@@ -1117,10 +1117,21 @@ class FakeRemoteViewer(QMainWindow):
         self._reconnect_busy = False
         self._force_reconnect_on_scan = False
         self._closing = False
+        self._saved_vp_h = 0
+        self._saved_win_pos: tuple[int, int] | None = None
 
         self._load_config()
         self._apply_style()
         self._build_ui()
+
+        # Restore previously saved window size & position (if valid on current monitors)
+        if self._saved_vp_h > 0:
+            self._snap_window_to_aspect(self._saved_vp_h)
+        if self._saved_win_pos is not None:
+            sx, sy = self._saved_win_pos
+            screen = QGuiApplication.primaryScreen()
+            if screen and screen.virtualGeometry().adjusted(-100, -40, 100, 100).contains(QPoint(sx + 60, sy + 40)):
+                self.move(sx, sy)
 
         # Sync mode_combo with loaded config
         mode_idx = self.mode_combo.findData(self._conn_mode)
@@ -1171,6 +1182,11 @@ class FakeRemoteViewer(QMainWindow):
             cm = data.get("conn_mode", "usb")
             if cm in ("usb", "wifi"):
                 self._conn_mode = cm
+            svh = int(data.get("saved_vp_h", 0) or 0)
+            if svh > 0:
+                self._saved_vp_h = svh
+            if "win_x" in data and "win_y" in data:
+                self._saved_win_pos = (int(data["win_x"]), int(data["win_y"]))
         except Exception:
             pass
 
@@ -1186,11 +1202,23 @@ class FakeRemoteViewer(QMainWindow):
             "capcut_include_subfolders": self.capcut_include_subfolders,
             "capcut_delete_after_send": self.capcut_delete_after_send,
             "conn_mode": self._conn_mode,
+            "saved_vp_h": self._saved_vp_h,
         }
+        if self._saved_win_pos is not None:
+            data["win_x"], data["win_y"] = self._saved_win_pos
         try:
             _config_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+    def _remember_window_geometry(self):
+        if self.isMinimized() or self.isMaximized() or self.isFullScreen():
+            return
+        vp_h = self.viewport.height()
+        if vp_h >= 200:
+            self._saved_vp_h = vp_h
+            self._saved_win_pos = (self.x(), self.y())
+            self._save_config()
 
     def _apply_style(self):
         self.setStyleSheet("""
@@ -1501,7 +1529,9 @@ class FakeRemoteViewer(QMainWindow):
                     if vp_w > 0 and vp_h > 0:
                         ideal_h = int(round(vp_w / self._phone_aspect))
                         if abs(vp_h - ideal_h) > 1:
-                            QTimer.singleShot(0, lambda h=ideal_h: self._snap_window_to_aspect(h))
+                            QTimer.singleShot(0, lambda h=ideal_h: (self._snap_window_to_aspect(h), self._remember_window_geometry()))
+                        else:
+                            QTimer.singleShot(0, self._remember_window_geometry)
         return super().nativeEvent(eventType, message)
 
     def resizeEvent(self, event):
@@ -1859,7 +1889,8 @@ class FakeRemoteViewer(QMainWindow):
             if 0.3 < ratio < 3.0:
                 self._phone_aspect = ratio
                 _, min_h = self._min_viewport_size()
-                self._snap_window_to_aspect(min_h)
+                target_h = max(self._saved_vp_h, min_h) if self._saved_vp_h > 0 else min_h
+                self._snap_window_to_aspect(target_h)
 
     def _on_vnc_connected(self, w: int, h: int):
         dev = self.current_device()
@@ -2092,6 +2123,7 @@ class FakeRemoteViewer(QMainWindow):
         dlg.exec()
 
     def closeEvent(self, event):
+        self._remember_window_geometry()
         self._closing = True
         self._clip_pull_timer.stop()
         self._reconnect_timer.stop()
