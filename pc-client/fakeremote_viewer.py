@@ -402,7 +402,34 @@ def _config_path() -> Path:
     return Path.home() / ".fakeremote_config.json"
 
 
+def _detect_capcut_export_dir() -> tuple[str, str]:
+    """Auto-detect CapCut / JianyingPro Desktop export directory from Windows Registry."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            candidates = (
+                (r"Software\Bytedance\CapCut\Modules\Export", "CapCut"),
+                (r"Software\Bytedance\JianyingPro\Modules\Export", "JianyingPro"),
+            )
+            for subkey, label in candidates:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
+                        val, _ = winreg.QueryValueEx(key, "ExportPath")
+                        if isinstance(val, str) and val.strip():
+                            norm = os.path.normpath(val.strip())
+                            if os.path.isdir(norm):
+                                return norm, label
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    return "", ""
+
+
 def _default_capcut_dir() -> str:
+    detected, _ = _detect_capcut_export_dir()
+    if detected:
+        return detected
     videos = Path.home() / "Videos"
     if videos.is_dir():
         return str(videos)
@@ -968,12 +995,21 @@ class SetupDialog(QDialog):
         r_cap = QHBoxLayout()
         r_cap.addWidget(QLabel("Thư mục xuất:"))
         self.capcut_dir_edit = QLineEdit(parent.capcut_watch_dir)
-        self.capcut_dir_edit.setPlaceholderText("Chọn thư mục CapCut xuất video (vd: C:\\Users\\...\\Videos)")
+        self.capcut_dir_edit.setPlaceholderText("Chọn hoặc quét thư mục CapCut xuất video")
         r_cap.addWidget(self.capcut_dir_edit, 1)
+        scan_cap_btn = QPushButton("Quét CapCut")
+        scan_cap_btn.setToolTip("Tự động đọc thư mục xuất video hiện tại từ cấu hình CapCut Desktop")
+        scan_cap_btn.clicked.connect(self._scan_capcut_dir)
+        r_cap.addWidget(scan_cap_btn)
         browse_cap_btn = QPushButton("Chọn...")
         browse_cap_btn.clicked.connect(self._browse_capcut_dir)
         r_cap.addWidget(browse_cap_btn)
         cfg.addLayout(r_cap)
+
+        self.capcut_scan_lbl = QLabel("")
+        self.capcut_scan_lbl.setStyleSheet("color: #22c55e; font-size: 11px;")
+        self.capcut_scan_lbl.hide()
+        cfg.addWidget(self.capcut_scan_lbl)
 
         self.capcut_sub_chk = QCheckBox("Quét cả thư mục con (khi CapCut tự tạo thư mục theo tên project)")
         self.capcut_sub_chk.setChecked(parent.capcut_include_subfolders)
@@ -1086,11 +1122,24 @@ class SetupDialog(QDialog):
         self._load_photos()
         self._load_files()
 
+    def _scan_capcut_dir(self):
+        detected, label = _detect_capcut_export_dir()
+        if detected:
+            self.capcut_dir_edit.setText(detected)
+            self.capcut_scan_lbl.setStyleSheet("color: #22c55e; font-size: 11px;")
+            self.capcut_scan_lbl.setText(f"✓ Đã quét thấy thư mục xuất của {label}: {detected}")
+            self.capcut_scan_lbl.show()
+        else:
+            self.capcut_scan_lbl.setStyleSheet("color: #f59e0b; font-size: 11px;")
+            self.capcut_scan_lbl.setText("Không tìm thấy cấu hình xuất của CapCut trên máy — hãy bấm 'Chọn...' thủ công.")
+            self.capcut_scan_lbl.show()
+
     def _browse_capcut_dir(self):
         start_dir = self.capcut_dir_edit.text().strip() or _default_capcut_dir()
         picked = QFileDialog.getExistingDirectory(self, "Chọn thư mục CapCut xuất video", start_dir)
         if picked:
             self.capcut_dir_edit.setText(picked)
+            self.capcut_scan_lbl.hide()
 
     def _save_settings(self):
         self.viewer.upload_target = self.target_combo.currentData()
