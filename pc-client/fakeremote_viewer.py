@@ -142,7 +142,7 @@ def probe_rfb_aspect(host: str, port: int) -> float | None:
 
 
 def find_hwnd_for_pid(pid: int) -> int | None:
-    """Find top-level visible window belonging to a given PID."""
+    """Find the real TightVNC viewer window (TvnWindowClass) belonging to a given PID — never a dialog."""
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -152,19 +152,22 @@ def find_hwnd_for_pid(pid: int) -> int | None:
         proc_id = wt.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(proc_id))
         if proc_id.value == pid:
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            cls_name = cls_buf.value
+            if cls_name != "TvnWindowClass":
+                return True
             length = user32.GetWindowTextLengthW(hwnd)
             buf = ctypes.create_unicode_buffer(length + 1)
             user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value
-            if "TightVNC" in title or "fakeRemote" in title or "TrollVNC" in title or length > 0:
-                found.append((hwnd, title))
+            found.append((hwnd, buf.value))
         return True
 
     user32.EnumWindows(enum_cb, 0)
     if not found:
         return None
     for hwnd, title in found:
-        if "TightVNC Viewer" in title:
+        if "TightVNC" in title or "fakeRemote" in title or "TrollVNC" in title:
             return hwnd
     return found[0][0]
 
@@ -1155,12 +1158,7 @@ class FakeRemoteViewer(QMainWindow):
         else:
             self._update_capcut_btn()
 
-        # Lightweight USB VNC auto-reconnect watchdog (3s) so idle drops / cable replugs recover automatically
-        self._last_reconnect_ts = 0.0
-        self._vnc_watchdog_timer = QTimer(self)
-        self._vnc_watchdog_timer.timeout.connect(self._check_vnc_health)
-        self._vnc_watchdog_timer.start(3000)
-
+        self._force_reconnect_on_scan = False
         self.scan_devices()
 
     def _load_config(self):
@@ -1331,8 +1329,8 @@ class FakeRemoteViewer(QMainWindow):
         self.scan_btn = QToolButton()
         self.scan_btn.setText("↻")
         self.scan_btn.setFocusPolicy(Qt.NoFocus)
-        self.scan_btn.setToolTip("Quét lại USB & Wi-Fi")
-        self.scan_btn.clicked.connect(self.scan_devices)
+        self.scan_btn.setToolTip("Kết nối lại / Quét lại thiết bị")
+        self.scan_btn.clicked.connect(self.reload_connection)
         tb.addWidget(self.scan_btn)
 
         self.send_btn = QToolButton()
@@ -1728,6 +1726,13 @@ class FakeRemoteViewer(QMainWindow):
         self._clear_usb_forwarders()
         self.scan_devices()
 
+    def reload_connection(self):
+        """Hard-reset VNC viewer & USB tunnels (same as restarting the app) so Reload never leaves a black screen."""
+        self._kill_vnc_proc()
+        self._clear_usb_forwarders()
+        self._force_reconnect_on_scan = True
+        self.scan_devices()
+
     def scan_devices(self):
         if self.scan_worker and self.scan_worker.isRunning():
             return
@@ -1740,6 +1745,8 @@ class FakeRemoteViewer(QMainWindow):
 
     def _on_scan_done(self, devices: list):
         self.scan_btn.setEnabled(True)
+        force_reconn = self._force_reconnect_on_scan
+        self._force_reconnect_on_scan = False
         prev_key = self._locked_device.get("key") if self._locked_device else None
         self.dev_combo.clear()
         mode_lbl = "USB" if self._conn_mode == "usb" else "Wi-Fi"
@@ -1759,7 +1766,7 @@ class FakeRemoteViewer(QMainWindow):
             if matched_idx >= 0:
                 self.dev_combo.setCurrentIndex(matched_idx)
                 self._locked_device = devices[matched_idx]
-                if not self.vnc_proc or self.vnc_proc.poll() is not None:
+                if force_reconn or not self.vnc_proc or self.vnc_proc.poll() is not None:
                     self._connect_selected_device()
             else:
                 # Keep locked device waiting rather than switching to a different iPhone!
@@ -1780,17 +1787,29 @@ class FakeRemoteViewer(QMainWindow):
         dev = self.current_device()
         if dev:
             self._locked_device = dev
+            self._kill_vnc_proc()
+            self._clear_usb_forwarders()
             self._connect_selected_device()
 
     def _check_auto_reconnect(self):
-        """If the locked device dropped, silently probe ONLY that exact device and reconnect when back."""
+        """If the locked device dropped or its USB device_id changed, probe ONLY that exact device and reconnect."""
         if not self._locked_device or self._reconnect_busy:
-            return
-        # Still alive?
-        if self.vnc_proc is not None and self.vnc_proc.poll() is None:
             return
         locked = dict(self._locked_device)
         if locked.get("mode") != self._conn_mode:
+            return
+
+        vnc_dead = (self.vnc_proc is None or self.vnc_proc.poll() is not None)
+        id_changed = False
+        if locked["mode"] == "usb":
+            target_udid = locked.get("udid")
+            for u in usbmux_list_usb_devices():
+                if u.get("udid") == target_udid:
+                    if u.get("device_id") != locked.get("device_id"):
+                        id_changed = True
+                    break
+
+        if not vnc_dead and not id_changed:
             return
 
         self._reconnect_busy = True
@@ -1837,20 +1856,29 @@ class FakeRemoteViewer(QMainWindow):
                 self.dev_combo.setItemData(i, dev)
                 self.dev_combo.setCurrentIndex(i)
                 break
+        self._kill_vnc_proc()
         self._clear_usb_forwarders()
         self._connect_selected_device()
 
     def _kill_vnc_proc(self):
         if self.vnc_container is not None:
+            self.vnc_container.hide()
             self.viewport_layout.removeWidget(self.vnc_container)
+            self.vnc_container.setParent(None)
             self.vnc_container.deleteLater()
             self.vnc_container = None
         if self.vnc_proc is not None:
-            try:
-                self.vnc_proc.terminate()
-            except Exception:
-                pass
+            proc = self.vnc_proc
             self.vnc_proc = None
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.8)
+                except Exception:
+                    pass
 
     def _connect_selected_device(self):
         host, vnc_p, is_usb = self.resolve_endpoint("vnc")
@@ -2126,43 +2154,7 @@ class FakeRemoteViewer(QMainWindow):
         dlg = SetupDialog(self)
         dlg.exec()
 
-    def _check_vnc_health(self):
-        """Auto-reconnect USB VNC if iPhone slept, cable was replugged, or vnc_core dropped after long idle."""
-        now = time.monotonic()
-        if now - self._last_reconnect_ts < 3.0:
-            return
-        dev = self.current_device()
-        if not dev or dev.get("mode") != "usb":
-            return
-
-        vnc_dead = (self.vnc_proc is not None and self.vnc_proc.poll() is not None)
-        usb_devs = usbmux_list_usb_devices()
-        matched = None
-        want_udid = dev.get("udid")
-        for u in usb_devs:
-            if want_udid and u.get("udid") == want_udid:
-                matched = u
-                break
-        if matched is None and usb_devs:
-            matched = usb_devs[0]
-
-        if matched is None:
-            if vnc_dead:
-                self.status_lbl.setText("Mất kết nối USB — đang chờ cắm lại cáp iPhone...")
-                self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
-            return
-
-        new_did = matched.get("device_id")
-        id_changed = (new_did is not None and new_did != dev.get("device_id"))
-        if id_changed or vnc_dead:
-            self._last_reconnect_ts = now
-            dev["device_id"] = new_did
-            dev["udid"] = matched.get("udid") or want_udid
-            self.add_log("[USB] Phát hiện kết nối lại USB — đang tự động nối lại màn hình iPhone...")
-            self._connect_selected_device()
-
     def closeEvent(self, event):
-        self._vnc_watchdog_timer.stop()
         self._drag_timer.stop()
         self._clip_pull_timer.stop()
         self._reconnect_timer.stop()
