@@ -76,10 +76,24 @@ user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
 user32.GetCursorPos.restype = wt.BOOL
 user32.GetForegroundWindow.argtypes = []
 user32.GetForegroundWindow.restype = wt.HWND
+user32.SetParent.argtypes = [wt.HWND, wt.HWND]
+user32.SetParent.restype = wt.HWND
+user32.MoveWindow.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.BOOL]
+user32.MoveWindow.restype = wt.BOOL
+user32.IsWindow.argtypes = [wt.HWND]
+user32.IsWindow.restype = wt.BOOL
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wt.BOOL
+user32.RedrawWindow.argtypes = [wt.HWND, wt.LPVOID, wt.HANDLE, wt.UINT]
+user32.RedrawWindow.restype = wt.BOOL
 GA_ROOT = 2
 kernel32 = ctypes.windll.kernel32
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
+WS_CHILD = 0x40000000
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_CLIPCHILDREN = 0x02000000
 WS_CAPTION = 0x00C00000
 WS_BORDER = 0x00800000
 WS_DLGFRAME = 0x00400000
@@ -95,6 +109,11 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOZORDER = 0x0004
 SWP_FRAMECHANGED = 0x0020
+RDW_INVALIDATE = 0x0001
+RDW_ERASE = 0x0004
+RDW_ALLCHILDREN = 0x0080
+RDW_UPDATENOW = 0x0100
+RDW_FRAME = 0x0400
 VK_LBUTTON = 0x01
 WM_SIZING = 0x0214
 WM_EXITSIZEMOVE = 0x0232
@@ -1102,6 +1121,7 @@ class FakeRemoteViewer(QMainWindow):
         self.active_usb_device_id: int | None = None
         self.vnc_proc: subprocess.Popen | None = None
         self.vnc_container: QWidget | None = None
+        self._vnc_hwnd: int | None = None
         self.kbd_client = PersistentRFBKeyboard()
         self.worker = None
         self.scan_worker = None
@@ -1400,8 +1420,9 @@ class FakeRemoteViewer(QMainWindow):
         st.addWidget(self.progress)
         root.addWidget(self.st_widget)
 
-        # --- TightVNC Viewport Container ---
+        # --- TightVNC Viewport Container (native Win32 child HWND so SetParent never corrupts Qt toolbar) ---
         self.viewport = QWidget()
+        self.viewport.setAttribute(Qt.WA_NativeWindow, True)
         self.viewport.setStyleSheet("background-color: #000000;")
         self.viewport_layout = QVBoxLayout(self.viewport)
         self.viewport_layout.setContentsMargins(0, 0, 0, 0)
@@ -1494,8 +1515,36 @@ class FakeRemoteViewer(QMainWindow):
                             QTimer.singleShot(0, lambda h=ideal_h: self._snap_window_to_aspect(h))
         return super().nativeEvent(eventType, message)
 
+    def _sync_vnc_hwnd_geometry(self):
+        """Keep the Win32 SetParent-embedded TightVNC viewport strictly matched to self.viewport."""
+        hwnd = self._vnc_hwnd
+        if not hwnd or not user32.IsWindow(hwnd) or self.isMinimized() or not self.isVisible():
+            return
+        vp_hwnd = int(self.viewport.winId())
+        cr = wt.RECT()
+        if vp_hwnd and user32.GetClientRect(vp_hwnd, ctypes.byref(cr)):
+            w = cr.right - cr.left
+            h = cr.bottom - cr.top
+            if w > 0 and h > 0:
+                user32.MoveWindow(hwnd, 0, 0, w, h, True)
+                user32.RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)
+
+    def _restore_after_minimize(self):
+        if self.isMinimized() or not self.isVisible():
+            return
+        self._sync_vnc_hwnd_geometry()
+        if hasattr(self, "tb_widget"):
+            self.tb_widget.update()
+        if hasattr(self, "st_widget"):
+            self.st_widget.update()
+        self.update()
+        main_hwnd = int(self.winId())
+        if main_hwnd:
+            user32.RedrawWindow(main_hwnd, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._sync_vnc_hwnd_geometry()
         if hasattr(self, "overlay") and self.overlay.isVisible():
             self.overlay.setGeometry(self._viewport_global_rect())
 
@@ -1671,7 +1720,11 @@ class FakeRemoteViewer(QMainWindow):
             self.kbd_client.release_modifiers()
 
     def changeEvent(self, event):
-        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+        if event.type() == QEvent.WindowStateChange:
+            if not self.isMinimized():
+                QTimer.singleShot(50, self._restore_after_minimize)
+                QTimer.singleShot(200, self._restore_after_minimize)
+        elif event.type() == QEvent.ActivationChange and not self.isActiveWindow():
             QTimer.singleShot(30, self._release_ios_modifiers_if_left)
         super().changeEvent(event)
 
@@ -1869,6 +1922,15 @@ class FakeRemoteViewer(QMainWindow):
         self._connect_selected_device()
 
     def _kill_vnc_proc(self):
+        if self._vnc_hwnd is not None:
+            hwnd = self._vnc_hwnd
+            self._vnc_hwnd = None
+            try:
+                if user32.IsWindow(hwnd):
+                    user32.ShowWindow(hwnd, 0)
+                    user32.SetParent(hwnd, 0)
+            except Exception:
+                pass
         if self.vnc_container is not None:
             self.vnc_container.hide()
             self.viewport_layout.removeWidget(self.vnc_container)
@@ -1953,22 +2015,27 @@ class FakeRemoteViewer(QMainWindow):
                 QTimer.singleShot(200, self._try_attach_vnc_hwnd)
             return
 
+        # Embed TvnWindowClass via pure Win32 SetParent into self.viewport (immune to Qt6 QWindowContainer minimize black-screen bug)
+        vp_hwnd = int(self.viewport.winId())
+        vp_style = user32.GetWindowLongW(vp_hwnd, GWL_STYLE)
+        user32.SetWindowLongW(vp_hwnd, GWL_STYLE, vp_style | WS_CLIPCHILDREN)
+
         style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-        style &= ~(WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+        style &= ~(WS_POPUP | WS_CAPTION | WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+        style |= (WS_CHILD | WS_VISIBLE)
         user32.SetWindowLongW(hwnd, GWL_STYLE, style)
         exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
         exstyle &= ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE)
         user32.SetWindowLongW(hwnd, GWL_EXSTYLE, exstyle)
+        user32.SetParent(hwnd, vp_hwnd)
         user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
 
-        qwin = QWindow.fromWinId(hwnd)
-        container = QWidget.createWindowContainer(qwin, self.viewport)
-        container.setFocusPolicy(Qt.NoFocus)  # Keep keyboard focus in FakeRemoteViewer for 0ms PersistentRFBKeyboard
+        self._vnc_hwnd = hwnd
         self.placeholder_lbl.hide()
-        self.viewport_layout.addWidget(container)
-        self.vnc_container = container
+        self._sync_vnc_hwnd_geometry()
         self.overlay.raise_()
         QTimer.singleShot(50, self._snap_window_to_aspect)
+        QTimer.singleShot(120, self._sync_vnc_hwnd_geometry)
 
     def _update_capcut_btn(self):
         if not hasattr(self, "capcut_btn"):
