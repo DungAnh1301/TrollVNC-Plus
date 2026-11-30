@@ -58,6 +58,8 @@ from trollvnc_plus import (
     ScanDevicesWorker,
     UploadWorker,
     DownloadWorker,
+    usbmux_list_usb_devices,
+    usbmux_connect_device,
     find_ffmpeg,
     find_tightvnc,
     format_bytes,
@@ -1068,6 +1070,7 @@ class FakeRemoteViewer(QMainWindow):
 
     ios_clip_received = Signal(str)
     capcut_fs_changed = Signal()
+    reconnect_ready = Signal(dict)
 
     def __init__(self):
         super().__init__()
@@ -1112,17 +1115,31 @@ class FakeRemoteViewer(QMainWindow):
         self._current_upload_delete_paths: list[str] = []
         self._current_upload_tag: str = ""
         self._capcut_watcher = CapCutFolderWatcher()
+        self._conn_mode = "usb"  # "usb" or "wifi" — strictly locked, never auto-switches
+        self._locked_device: dict | None = None
+        self._reconnect_busy = False
 
         self._load_config()
         self._apply_style()
         self._build_ui()
 
+        # Sync mode_combo with loaded config
+        mode_idx = self.mode_combo.findData(self._conn_mode)
+        if mode_idx >= 0:
+            self.mode_combo.setCurrentIndex(mode_idx)
+
         # Instant 2-way PC <-> iPhone UTF-8 clipboard sync over USB
         self.ios_clip_received.connect(self._apply_ios_clipboard_to_pc)
+        self.reconnect_ready.connect(self._on_reconnect_ready)
         QApplication.clipboard().dataChanged.connect(self._on_pc_clipboard_changed)
         self._clip_pull_timer = QTimer(self)
         self._clip_pull_timer.timeout.connect(self._poll_ios_clipboard)
         self._clip_pull_timer.start(600)
+
+        # Auto-reconnect ONLY to the exact locked device (never jumps to another iPhone or Wi-Fi)
+        self._reconnect_timer = QTimer(self)
+        self._reconnect_timer.timeout.connect(self._check_auto_reconnect)
+        self._reconnect_timer.start(2500)
 
         # Monitor external file drags over the embedded TightVNC viewport
         self._drag_timer = QTimer(self)
@@ -1157,6 +1174,9 @@ class FakeRemoteViewer(QMainWindow):
                 self.capcut_watch_dir = watch_dir
             self.capcut_include_subfolders = bool(data.get("capcut_include_subfolders", True))
             self.capcut_delete_after_send = bool(data.get("capcut_delete_after_send", False))
+            cm = data.get("conn_mode", "usb")
+            if cm in ("usb", "wifi"):
+                self._conn_mode = cm
         except Exception:
             pass
 
@@ -1171,6 +1191,7 @@ class FakeRemoteViewer(QMainWindow):
             "capcut_watch_dir": self.capcut_watch_dir,
             "capcut_include_subfolders": self.capcut_include_subfolders,
             "capcut_delete_after_send": self.capcut_delete_after_send,
+            "conn_mode": self._conn_mode,
         }
         try:
             _config_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1281,6 +1302,15 @@ class FakeRemoteViewer(QMainWindow):
         tb = QHBoxLayout(self.tb_widget)
         tb.setContentsMargins(8, 4, 8, 4)
         tb.setSpacing(6)
+
+        self.mode_combo = QComboBox()
+        self.mode_combo.setFocusPolicy(Qt.NoFocus)
+        self.mode_combo.setFixedWidth(64)
+        self.mode_combo.addItem("USB", "usb")
+        self.mode_combo.addItem("Wi-Fi", "wifi")
+        self.mode_combo.setToolTip("Chọn chế độ kết nối cố định (USB hoặc Wi-Fi — không bao giờ tự nhảy chế độ)")
+        self.mode_combo.activated.connect(self._on_mode_changed)
+        tb.addWidget(self.mode_combo)
 
         self.dev_combo = QComboBox()
         self.dev_combo.setEditable(False)
@@ -1680,30 +1710,127 @@ class FakeRemoteViewer(QMainWindow):
         h, p, _ = self.resolve_endpoint("media")
         return f"http://{h}:{p}"
 
+    def _on_mode_changed(self, _idx: int):
+        new_mode = self.mode_combo.currentData()
+        if new_mode == self._conn_mode:
+            return
+        self._conn_mode = new_mode
+        self._save_config()
+        self._locked_device = None
+        self._kill_vnc_proc()
+        self._clear_usb_forwarders()
+        self.scan_devices()
+
     def scan_devices(self):
         if self.scan_worker and self.scan_worker.isRunning():
             return
         self.scan_btn.setEnabled(False)
-        self.status_lbl.setText("Đang quét USB & Wi-Fi...")
-        self.scan_worker = ScanDevicesWorker(self.vnc_port, self.media_port)
+        mode_lbl = "USB" if self._conn_mode == "usb" else "Wi-Fi"
+        self.status_lbl.setText(f"Đang quét {mode_lbl}...")
+        self.scan_worker = ScanDevicesWorker(self.vnc_port, self.media_port, mode=self._conn_mode)
         self.scan_worker.found_signal.connect(self._on_scan_done)
         self.scan_worker.start()
 
     def _on_scan_done(self, devices: list):
         self.scan_btn.setEnabled(True)
+        prev_key = self._locked_device.get("key") if self._locked_device else None
         self.dev_combo.clear()
+        mode_lbl = "USB" if self._conn_mode == "usb" else "Wi-Fi"
         if not devices:
-            self.status_lbl.setText("Không tìm thấy iPhone — kiểm tra cáp USB / Wi-Fi")
+            self.status_lbl.setText(f"Không thấy iPhone qua {mode_lbl}")
+            self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
             return
-        best_idx = 0
+
+        # If already locked to a specific device, NEVER jump to another device!
+        matched_idx = -1
         for i, d in enumerate(devices):
             self.dev_combo.addItem(d["label"], d)
-            if d["mode"] == "usb" and d["media"]:
+            if prev_key and d.get("key") == prev_key:
+                matched_idx = i
+
+        if prev_key:
+            if matched_idx >= 0:
+                self.dev_combo.setCurrentIndex(matched_idx)
+                self._locked_device = devices[matched_idx]
+                if not self.vnc_proc or self.vnc_proc.poll() is not None:
+                    self._connect_selected_device()
+            else:
+                # Keep locked device waiting rather than switching to a different iPhone!
+                self.status_lbl.setText(f"Đang chờ đúng máy cũ kết nối lại ({prev_key})...")
+                self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+            return
+
+        best_idx = 0
+        for i, d in enumerate(devices):
+            if d.get("media"):
                 best_idx = i
+                break
         self.dev_combo.setCurrentIndex(best_idx)
+        self._locked_device = devices[best_idx]
         self._connect_selected_device()
 
     def _on_device_chosen(self, _idx: int):
+        dev = self.current_device()
+        if dev:
+            self._locked_device = dev
+            self._connect_selected_device()
+
+    def _check_auto_reconnect(self):
+        """If the locked device dropped, silently probe ONLY that exact device and reconnect when back."""
+        if not self._locked_device or self._reconnect_busy:
+            return
+        # Still alive?
+        if self.vnc_proc is not None and self.vnc_proc.poll() is None:
+            return
+        locked = dict(self._locked_device)
+        if locked.get("mode") != self._conn_mode:
+            return
+
+        self._reconnect_busy = True
+        self.status_lbl.setText(f"Mất kết nối ({locked.get('label', '')[:28]}) — đang tự nối lại...")
+        self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+
+        def _probe():
+            try:
+                if locked["mode"] == "usb":
+                    target_udid = locked.get("udid")
+                    for u in usbmux_list_usb_devices():
+                        if u.get("udid") == target_udid:
+                            s = usbmux_connect_device(u["device_id"], self.vnc_port, timeout=1.2)
+                            s.close()
+                            updated = dict(locked)
+                            updated["device_id"] = u["device_id"]
+                            self.reconnect_ready.emit(updated)
+                            return
+                else:
+                    ip = locked.get("ip")
+                    if ip:
+                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        s.settimeout(1.0)
+                        try:
+                            if s.connect_ex((ip, self.vnc_port)) == 0:
+                                self.reconnect_ready.emit(locked)
+                        finally:
+                            s.close()
+            except Exception:
+                pass
+            finally:
+                self._reconnect_busy = False
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    def _on_reconnect_ready(self, dev: dict):
+        if not self._locked_device or self._locked_device.get("key") != dev.get("key"):
+            return
+        self._locked_device = dev
+        # Update matching combo item data with refreshed USB device_id
+        for i in range(self.dev_combo.count()):
+            item_dev = self.dev_combo.itemData(i)
+            if isinstance(item_dev, dict) and item_dev.get("key") == dev.get("key"):
+                self.dev_combo.setItemData(i, dev)
+                self.dev_combo.setCurrentIndex(i)
+                break
+        self._clear_usb_forwarders()
         self._connect_selected_device()
 
     def _kill_vnc_proc(self):
@@ -1995,6 +2122,7 @@ class FakeRemoteViewer(QMainWindow):
     def closeEvent(self, event):
         self._drag_timer.stop()
         self._clip_pull_timer.stop()
+        self._reconnect_timer.stop()
         self._capcut_timer.stop()
         self._capcut_watcher.stop_listening()
         self.kbd_client.release_all()

@@ -72,7 +72,7 @@ static int gTvCtlPort = 0;        // port for control connections (0 = disabled)
 static NSString *gBindHost = nil; // optional bind address from CLI/config
 static NSString *gDesktopName = @"fakeRemote";
 static BOOL gViewOnly = NO;
-static double gKeepAliveSec = 0.0; // 15..86400
+static double gKeepAliveSec = 30.0; // Keep awake while client connected to avoid deep-sleep drops
 static BOOL gClipboardEnabled = YES;
 static BOOL gIsDaemonMode = NO; // set when launched with -daemon
 

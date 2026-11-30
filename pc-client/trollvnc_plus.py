@@ -545,10 +545,11 @@ class ScanDevicesWorker(QThread):
     found_signal = Signal(list)
     log_signal = Signal(str)
 
-    def __init__(self, vnc_port: int = 5901, media_port: int = 5910):
+    def __init__(self, vnc_port: int = 5901, media_port: int = 5910, mode: str = "usb"):
         super().__init__()
         self.vnc_port = vnc_port
         self.media_port = media_port
+        self.mode = mode  # "usb", "wifi", or "all"
 
     def _get_local_prefix(self) -> str:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -564,85 +565,89 @@ class ScanDevicesWorker(QThread):
     def run(self):
         devices = []
 
-        # 1. USB devices via usbmuxd (fastest!)
-        usb_devs = usbmux_list_usb_devices()
-        for u in usb_devs:
-            dev_id = u["device_id"]
-            udid = u["udid"]
-            short_udid = udid[:13] + "..." if len(udid) > 16 else udid
-            has_vnc = False
-            has_media = False
-            for port, flag in ((self.vnc_port, "vnc"), (self.media_port, "media")):
-                try:
-                    s = usbmux_connect_device(dev_id, port, timeout=1.5)
-                    s.close()
-                    if flag == "vnc":
-                        has_vnc = True
-                    else:
-                        has_media = True
-                except Exception:
-                    pass
-            if has_vnc or has_media:
-                tag = "fakeRemote (Cáp USB siêu nhanh)" if has_media else "Chỉ có VNC (USB)"
-                devices.append(
-                    {
-                        "mode": "usb",
-                        "device_id": dev_id,
-                        "udid": udid,
-                        "ip": "127.0.0.1",
-                        "vnc": has_vnc,
-                        "media": has_media,
-                        "label": f"[USB] {short_udid}  —  {tag}",
-                    }
-                )
+        # 1. USB devices via usbmuxd
+        if self.mode in ("usb", "all"):
+            usb_devs = usbmux_list_usb_devices()
+            for u in usb_devs:
+                dev_id = u["device_id"]
+                udid = u["udid"]
+                short_udid = udid[:13] + "..." if len(udid) > 16 else udid
+                has_vnc = False
+                has_media = False
+                for port, flag in ((self.vnc_port, "vnc"), (self.media_port, "media")):
+                    try:
+                        s = usbmux_connect_device(dev_id, port, timeout=1.5)
+                        s.close()
+                        if flag == "vnc":
+                            has_vnc = True
+                        else:
+                            has_media = True
+                    except Exception:
+                        pass
+                if has_vnc or has_media:
+                    tag = "fakeRemote (USB)" if has_media else "Chỉ có VNC (USB)"
+                    devices.append(
+                        {
+                            "key": f"usb:{udid}",
+                            "mode": "usb",
+                            "device_id": dev_id,
+                            "udid": udid,
+                            "ip": "127.0.0.1",
+                            "vnc": has_vnc,
+                            "media": has_media,
+                            "label": f"[USB] {short_udid}  —  {tag}",
+                        }
+                    )
 
         # 2. Wi-Fi / LAN devices
-        prefix = self._get_local_prefix()
-        self.log_signal.emit(f"[Quét] Đã quét USB ({len(usb_devs)} thiết bị), đang quét LAN {prefix}.1-254...")
+        if self.mode in ("wifi", "all"):
+            prefix = self._get_local_prefix()
+            self.log_signal.emit(f"[Quét LAN] Đang tìm iPhone trong dải {prefix}.1-254...")
 
-        def probe(args):
-            ip, port = args
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(0.35)
-            try:
-                if sock.connect_ex((ip, port)) == 0:
-                    return (ip, port)
-            finally:
-                sock.close()
-            return None
+            def probe(args):
+                ip, port = args
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(0.35)
+                try:
+                    if sock.connect_ex((ip, port)) == 0:
+                        return (ip, port)
+                finally:
+                    sock.close()
+                return None
 
-        targets = [(f"{prefix}.{i}", p) for i in range(1, 255) for p in (self.vnc_port, self.media_port)]
-        by_ip: dict[str, dict] = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
-            for res in ex.map(probe, targets):
-                if not res:
-                    continue
-                ip, port = res
-                info = by_ip.setdefault(ip, {"ip": ip, "vnc": False, "media": False})
-                if port == self.vnc_port:
-                    info["vnc"] = True
-                if port == self.media_port:
-                    info["media"] = True
+            targets = [(f"{prefix}.{i}", p) for i in range(1, 255) for p in (self.vnc_port, self.media_port)]
+            by_ip: dict[str, dict] = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
+                for res in ex.map(probe, targets):
+                    if not res:
+                        continue
+                    ip, port = res
+                    info = by_ip.setdefault(ip, {"ip": ip, "vnc": False, "media": False})
+                    if port == self.vnc_port:
+                        info["vnc"] = True
+                    if port == self.media_port:
+                        info["media"] = True
 
-        for ip in sorted(by_ip.keys(), key=lambda x: [int(p) for p in x.split(".")]):
-            info = by_ip[ip]
-            if info["vnc"] and info["media"]:
-                tag = "fakeRemote (Wi-Fi)"
-            elif info["media"]:
-                tag = "Chỉ có Media (Wi-Fi)"
-            else:
-                tag = "Chỉ có VNC (chưa bật fakeRemote 5910)"
-            devices.append(
-                {
-                    "mode": "wifi",
-                    "device_id": None,
-                    "udid": None,
-                    "ip": ip,
-                    "vnc": info["vnc"],
-                    "media": info["media"],
-                    "label": f"[Wi-Fi] {ip}  —  {tag}",
-                }
-            )
+            for ip in sorted(by_ip.keys(), key=lambda x: [int(p) for p in x.split(".")]):
+                info = by_ip[ip]
+                if info["vnc"] and info["media"]:
+                    tag = "fakeRemote (Wi-Fi)"
+                elif info["media"]:
+                    tag = "Chỉ có Media (Wi-Fi)"
+                else:
+                    tag = "Chỉ có VNC (Wi-Fi)"
+                devices.append(
+                    {
+                        "key": f"wifi:{ip}",
+                        "mode": "wifi",
+                        "device_id": None,
+                        "udid": None,
+                        "ip": ip,
+                        "vnc": info["vnc"],
+                        "media": info["media"],
+                        "label": f"[Wi-Fi] {ip}  —  {tag}",
+                    }
+                )
 
         self.found_signal.emit(devices)
 

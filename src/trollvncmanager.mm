@@ -163,6 +163,9 @@ static void openLocalDummyService(uint16_t port) {
 }
 
 int main(int argc, const char *argv[]) {
+    /* Detach into own session so swiping away the UI app does not kill the background manager */
+    setsid();
+
     if (!argv || !argv[0] || argv[0][0] != '/') {
         fprintf(stderr, "This program must be run from an absolute path\n");
         return EXIT_FAILURE;
@@ -275,8 +278,8 @@ int main(int argc, const char *argv[]) {
             [gWatchDog setGroupName:@"mobile"];
         }
 
-        [gWatchDog setExitTimeOut:3.0];
-        [gWatchDog setThrottleInterval:5.0];
+        [gWatchDog setExitTimeOut:2.0];
+        [gWatchDog setThrottleInterval:1.0];
         [gWatchDog setKeepAlive:@YES];
 
         NSError *argError = nil;
