@@ -1155,6 +1155,12 @@ class FakeRemoteViewer(QMainWindow):
         else:
             self._update_capcut_btn()
 
+        # Lightweight USB VNC auto-reconnect watchdog (3s) so idle drops / cable replugs recover automatically
+        self._last_reconnect_ts = 0.0
+        self._vnc_watchdog_timer = QTimer(self)
+        self._vnc_watchdog_timer.timeout.connect(self._check_vnc_health)
+        self._vnc_watchdog_timer.start(3000)
+
         self.scan_devices()
 
     def _load_config(self):
@@ -1684,7 +1690,8 @@ class FakeRemoteViewer(QMainWindow):
         if self.active_usb_device_id == device_id and "media" in self.usb_forwarders:
             return
         self._clear_usb_forwarders()
-        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=True, udid=udid)
+        # Raw zero-overhead 256KB pipe for silky-smooth swiping (keyboard goes via PersistentRFBKeyboard)
+        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=False, udid=udid)
         self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port, udid=udid)
         self.active_usb_device_id = device_id
 
@@ -2119,7 +2126,43 @@ class FakeRemoteViewer(QMainWindow):
         dlg = SetupDialog(self)
         dlg.exec()
 
+    def _check_vnc_health(self):
+        """Auto-reconnect USB VNC if iPhone slept, cable was replugged, or vnc_core dropped after long idle."""
+        now = time.monotonic()
+        if now - self._last_reconnect_ts < 3.0:
+            return
+        dev = self.current_device()
+        if not dev or dev.get("mode") != "usb":
+            return
+
+        vnc_dead = (self.vnc_proc is not None and self.vnc_proc.poll() is not None)
+        usb_devs = usbmux_list_usb_devices()
+        matched = None
+        want_udid = dev.get("udid")
+        for u in usb_devs:
+            if want_udid and u.get("udid") == want_udid:
+                matched = u
+                break
+        if matched is None and usb_devs:
+            matched = usb_devs[0]
+
+        if matched is None:
+            if vnc_dead:
+                self.status_lbl.setText("Mất kết nối USB — đang chờ cắm lại cáp iPhone...")
+                self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+            return
+
+        new_did = matched.get("device_id")
+        id_changed = (new_did is not None and new_did != dev.get("device_id"))
+        if id_changed or vnc_dead:
+            self._last_reconnect_ts = now
+            dev["device_id"] = new_did
+            dev["udid"] = matched.get("udid") or want_udid
+            self.add_log("[USB] Phát hiện kết nối lại USB — đang tự động nối lại màn hình iPhone...")
+            self._connect_selected_device()
+
     def closeEvent(self, event):
+        self._vnc_watchdog_timer.stop()
         self._drag_timer.stop()
         self._clip_pull_timer.stop()
         self._reconnect_timer.stop()

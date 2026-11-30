@@ -142,6 +142,16 @@ def usbmux_list_usb_devices() -> list[dict]:
         return []
 
 
+def _enable_tcp_keepalive(sock: socket.socket, idle_ms: int = 15000, interval_ms: int = 3000):
+    """Enable OS-level TCP KeepAlive so idle USB tunnels detect silent drops instead of freezing."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle_ms, interval_ms))
+    except OSError:
+        pass
+
+
 def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0) -> socket.socket:
     s, resp = _usbmux_rpc(
         {
@@ -162,6 +172,7 @@ def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0
         s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
     except OSError:
         pass
+    _enable_tcp_keepalive(s)
     return s
 
 
@@ -306,6 +317,7 @@ class USBPortForwarder:
 
     def _handle_client(self, cfd: socket.socket):
         cfd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        _enable_tcp_keepalive(cfd)
         try:
             cfd.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
             cfd.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
