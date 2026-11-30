@@ -185,6 +185,8 @@ class USBPortForwarder:
         self.remote_port = remote_port
         self.rfb_fix_ctrl = rfb_fix_ctrl
         self._stop = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_socks: set[socket.socket] = set()
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", 0))
@@ -346,6 +348,9 @@ class USBPortForwarder:
             if ufd is None:
                 cfd.close()
                 return
+        with self._active_lock:
+            self._active_socks.add(cfd)
+            self._active_socks.add(ufd)
         c2s = self._pipe_rfb_client_to_server if self.rfb_fix_ctrl else self._pipe
         t1 = threading.Thread(target=c2s, args=(cfd, ufd), daemon=True)
         t2 = threading.Thread(target=self._pipe, args=(ufd, cfd), daemon=True)
@@ -353,6 +358,9 @@ class USBPortForwarder:
         t2.start()
         t1.join()
         t2.join()
+        with self._active_lock:
+            self._active_socks.discard(cfd)
+            self._active_socks.discard(ufd)
         cfd.close()
         ufd.close()
 
@@ -372,6 +380,14 @@ class USBPortForwarder:
             self._srv.close()
         except OSError:
             pass
+        with self._active_lock:
+            socks = list(self._active_socks)
+            self._active_socks.clear()
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------

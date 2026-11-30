@@ -111,7 +111,7 @@ WMSZ_BOTTOMRIGHT = 8
 def probe_rfb_aspect(host: str, port: int) -> float | None:
     """Quickly read iPhone framebuffer width/height via RFB ServerInit (<10ms over USB)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(1.0)
+    s.settimeout(0.6)
     try:
         s.connect((host, port))
         ver = s.recv(12)
@@ -1137,7 +1137,7 @@ class FakeRemoteViewer(QMainWindow):
         QApplication.clipboard().dataChanged.connect(self._on_pc_clipboard_changed)
         self._clip_pull_timer = QTimer(self)
         self._clip_pull_timer.timeout.connect(self._poll_ios_clipboard)
-        self._clip_pull_timer.start(600)
+        self._clip_pull_timer.start(2000)
 
         # Auto-reconnect ONLY to the exact locked device (never jumps to another iPhone or Wi-Fi)
         self._reconnect_timer = QTimer(self)
@@ -1530,7 +1530,13 @@ class FakeRemoteViewer(QMainWindow):
         threading.Thread(target=_send, daemon=True).start()
 
     def _poll_ios_clipboard(self):
-        if self._clip_poll_busy:
+        if self._clip_poll_busy or self._reconnect_busy:
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        if self.scan_worker and self.scan_worker.isRunning():
+            return
+        if not self.vnc_proc or self.vnc_proc.poll() is not None:
             return
         host, port, _ = self.resolve_endpoint("media")
         if not host:
@@ -1793,7 +1799,9 @@ class FakeRemoteViewer(QMainWindow):
 
     def _check_auto_reconnect(self):
         """If the locked device dropped or its USB device_id changed, probe ONLY that exact device and reconnect."""
-        if not self._locked_device or self._reconnect_busy:
+        if not self._locked_device or self._reconnect_busy or self._force_reconnect_on_scan:
+            return
+        if self.scan_worker and self.scan_worker.isRunning():
             return
         locked = dict(self._locked_device)
         if locked.get("mode") != self._conn_mode:
@@ -1884,11 +1892,16 @@ class FakeRemoteViewer(QMainWindow):
         host, vnc_p, is_usb = self.resolve_endpoint("vnc")
         if not host:
             return
-        try:
-            r = requests.get(f"{self.media_base_url()}/api/albums", timeout=2)
-            self.cached_albums = r.json().get("albums", [])
-        except Exception:
-            pass
+        media_url = f"{self.media_base_url()}/api/albums"
+
+        def _fetch_albums():
+            try:
+                r = requests.get(media_url, timeout=2)
+                self.cached_albums = r.json().get("albums", [])
+            except Exception:
+                pass
+
+        threading.Thread(target=_fetch_albums, daemon=True).start()
 
         detected = probe_rfb_aspect(host, vnc_p)
         if detected and 0.3 < detected < 3.0:
