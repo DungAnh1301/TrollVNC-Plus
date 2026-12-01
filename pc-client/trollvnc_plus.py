@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import time
@@ -366,6 +367,103 @@ class USBPortForwarder:
 # Workers
 # ---------------------------------------------------------------------------
 
+_PHPHOTOS_ERROR_VI = {
+    3305: "Bộ nhớ iPhone đã đầy — hãy xóa bớt video/ảnh và dọn sạch mục 'Đã xóa gần đây' trong Ảnh rồi gửi lại",
+    3300: "Định dạng ảnh/video không hợp lệ hoặc bị hỏng — iOS Photos không đọc được file này",
+    3301: "Tài nguyên ảnh/video trên iPhone tạm không khả dụng (thử gửi lại hoặc khởi động lại iPhone)",
+    3302: "Yêu cầu lưu vào Ảnh iPhone không hợp lệ",
+    3303: "Quyền truy cập Ảnh trên iPhone bị giới hạn (kiểm tra Cài đặt → Thời gian sử dụng)",
+    3304: "Chưa cấp quyền Ảnh cho fakeRemote trên iPhone (Cài đặt → Quyền riêng tư → Ảnh → Truy cập đầy đủ)",
+    3306: "Thư viện Ảnh iPhone gặp lỗi khi xử lý nhiều tác vụ cùng lúc — hãy thử gửi lại",
+    3311: "iPhone yêu cầu kết nối mạng (iCloud Photos) để hoàn tất lưu ảnh/video",
+    3072: "Thao tác lưu vào Ảnh đã bị hủy trên iPhone",
+    3105: "Thư viện Ảnh iPhone không hỗ trợ thay đổi này — thử gửi lại",
+    3106: "Thao tác lưu vào Ảnh iPhone bị gián đoạn — thử gửi lại",
+    3111: "Thư viện Ảnh iPhone đang bận — thử gửi lại sau vài giây",
+    -1: "Lỗi nội bộ Ảnh iOS (video không tương thích codec hoặc iPhone đầy bộ nhớ/quá tải — kiểm tra dung lượng trống hoặc thử khởi động lại iPhone)",
+}
+
+_HTTP_STATUS_VI = {
+    400: "Yêu cầu không hợp lệ hoặc file truyền chưa trọn vẹn",
+    401: "Không có quyền truy cập dịch vụ trên iPhone",
+    403: "Bị từ chối quyền truy cập trên iPhone",
+    404: "Không tìm thấy API trên iPhone (hãy kiểm tra bản fakeRemote trên iPhone)",
+    413: "File quá lớn vượt giới hạn nhận của máy chủ",
+    415: "Định dạng file không được Ảnh iPhone hỗ trợ (chỉ hỗ trợ jpg, png, heic, mp4, mov)",
+    500: "Lỗi xử lý trên iPhone",
+    503: "Dịch vụ trên iPhone đang bận — thử lại sau vài giây",
+}
+
+
+def translate_error_vi(raw_err: str | Exception, status_code: int | None = None) -> str:
+    """Translate iOS PhotoKit / HTTP / USB / socket errors into clear Vietnamese."""
+    msg = str(raw_err or "").strip()
+    low = msg.lower()
+
+    # 1. iOS PHPhotosErrorDomain codes
+    m_ph = re.search(r"PHPhotosErrorDomain\s+error\s+(-?\d+)", msg, re.IGNORECASE)
+    if m_ph:
+        code = int(m_ph.group(1))
+        desc = _PHPHOTOS_ERROR_VI.get(
+            code,
+            f"Lỗi Thư viện Ảnh iOS (mã {code}) — kiểm tra dung lượng trống, quyền Ảnh hoặc định dạng file",
+        )
+        return f"{desc} [PHPhotos {code}]"
+
+    # 2. iOS NSCocoaErrorDomain / POSIX disk full
+    if (
+        "no space left on device" in low
+        or "enospc" in low
+        or re.search(r"NSCocoaErrorDomain\s+error\s+640", msg, re.IGNORECASE)
+    ):
+        return "Bộ nhớ iPhone đã đầy hoàn toàn — hãy xóa bớt video/ảnh và dọn mục 'Đã xóa gần đây'"
+
+    # 3. iOS MediaTransferServer specific messages
+    if "incomplete upload stream" in low:
+        return "Đường truyền bị ngắt giữa chừng trước khi gửi xong file (kiểm tra cáp USB / Wi-Fi)"
+    if "not supported by ios photos" in low or "unsupported media type" in low:
+        return "Định dạng file không được Ảnh iPhone hỗ trợ (chỉ hỗ trợ jpg, png, heic, mp4, mov)"
+    if "not authorized" in low or "authorization" in low or "permission denied" in low:
+        return "Chưa cấp quyền truy cập Ảnh cho fakeRemote trên iPhone (Cài đặt → Quyền riêng tư → Ảnh → Truy cập đầy đủ)"
+    if "phphotolibrary save failed" in low:
+        return "Không thể lưu vào Thư viện Ảnh iPhone (kiểm tra dung lượng trống và quyền truy cập Ảnh)"
+    if "failed to create temp" in low or "failed to move" in low:
+        return "iPhone không ghi được file tạm (khả năng cao bộ nhớ iPhone đã đầy)"
+
+    # 4. Windows / Python / USB / Socket network errors
+    if isinstance(raw_err, FileNotFoundError) or "no such file" in low or "cannot find the file" in low:
+        return "Không tìm thấy file nguồn trên PC (file có thể đã bị xóa hoặc di chuyển)"
+    if isinstance(raw_err, PermissionError) or "being used by another process" in low or "access is denied" in low:
+        return "File trên PC đang bị ứng dụng khác khóa (ví dụ CapCut chưa xuất xong)"
+    if (
+        isinstance(raw_err, (ConnectionResetError, http.client.RemoteDisconnected))
+        or "10054" in low
+        or "connection reset" in low
+        or "remotedisconnected" in low
+    ):
+        return "Kết nối tới iPhone bị ngắt đột ngột (lỏng cáp USB hoặc app fakeRemote trên iPhone bị đóng)"
+    if isinstance(raw_err, ConnectionRefusedError) or "10061" in low or "connection refused" in low:
+        return "Không kết nối được tới iPhone — hãy mở lại app fakeRemote trên iPhone"
+    if isinstance(raw_err, (TimeoutError, socket.timeout)) or "timed out" in low:
+        return "Quá thời gian chờ iPhone phản hồi (kiểm tra cáp USB / mạng hoặc iPhone đang bị treo)"
+    if (
+        isinstance(raw_err, (ConnectionAbortedError, BrokenPipeError))
+        or "10053" in low
+        or "broken pipe" in low
+        or "connection aborted" in low
+    ):
+        return "Đường truyền bị hủy giữa chừng (kiểm tra cáp USB hoặc Wi-Fi)"
+    if "usbmux" in low or "27015" in low:
+        return "Chưa nhận cổng USB iPhone (kiểm tra cáp USB và dịch vụ Apple Mobile Device / iTunes)"
+
+    # 5. Fallback by HTTP status code
+    if status_code is not None and status_code in _HTTP_STATUS_VI:
+        base = _HTTP_STATUS_VI[status_code]
+        return f"{base} ({msg})" if msg and msg.lower() != "unknown error" else base
+
+    return msg or "Lỗi không xác định"
+
+
 class UploadWorker(QThread):
     log_signal = Signal(str)
     progress_signal = Signal(int)
@@ -389,6 +487,7 @@ class UploadWorker(QThread):
         self.album = album.strip()
         self.auto_convert_video = auto_convert_video
         self.via_usb = via_usb
+        self.last_error_vi = ""
 
     def _maybe_convert_video(self, path: str) -> tuple[str, bool]:
         ext = Path(path).suffix.lower()
@@ -526,10 +625,14 @@ class UploadWorker(QThread):
                         self.log_signal.emit(f"  -> XONG ({speed_str}): Đã lưu vào Tệp ({data.get('path', '')})")
                 else:
                     fail_count += 1
-                    self.log_signal.emit(f"  -> LỖI ({status}): {data.get('error', 'Unknown error')}")
+                    err_vi = translate_error_vi(data.get("error", "Unknown error"), status_code=status)
+                    self.last_error_vi = err_vi
+                    self.log_signal.emit(f"  -> LỖI ({status}): {err_vi}")
             except Exception as e:
                 fail_count += 1
-                self.log_signal.emit(f"  -> LỖI kết nối: {e}")
+                err_vi = translate_error_vi(e)
+                self.last_error_vi = err_vi
+                self.log_signal.emit(f"  -> LỖI kết nối: {err_vi}")
             finally:
                 if is_temp and os.path.exists(upload_path):
                     try:
@@ -682,7 +785,7 @@ class DownloadWorker(QThread):
             self.progress_signal.emit(100)
             self.done_signal.emit(True, f"{self.dest_path} ({speed:.1f} MB/s)")
         except Exception as e:
-            self.done_signal.emit(False, str(e))
+            self.done_signal.emit(False, translate_error_vi(e))
 
 
 class DropZone(QFrame):

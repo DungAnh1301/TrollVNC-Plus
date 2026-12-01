@@ -2305,9 +2305,16 @@ class FakeRemoteViewer(QMainWindow):
         self._current_upload_tag = ""
         if fail == 0:
             self.status_lbl.setText(f"{prefix}Đã gửi xong {ok} mục vào iPhone (Album: {self.upload_album or 'Gần đây'})")
+            self.status_lbl.setToolTip("")
             self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
         else:
-            self.status_lbl.setText(f"{prefix}Hoàn tất: {ok} thành công, {fail} lỗi (xem ⚙ -> Nhật ký)")
+            err_vi = getattr(self.worker, "last_error_vi", "") if self.worker else ""
+            if err_vi:
+                self.status_lbl.setText(f"{prefix}Lỗi ({fail}): {err_vi}")
+                self.status_lbl.setToolTip(err_vi)
+            else:
+                self.status_lbl.setText(f"{prefix}Hoàn tất: {ok} thành công, {fail} lỗi (xem ⚙ -> Nhật ký)")
+                self.status_lbl.setToolTip("")
             self.status_lbl.setStyleSheet("color: #f85149; font-size: 11px; font-weight: 600;")
         if self._upload_queue:
             QTimer.singleShot(150, self._drain_upload_queue)
