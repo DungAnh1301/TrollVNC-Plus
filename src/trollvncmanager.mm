@@ -304,10 +304,8 @@ int main(int argc, const char *argv[]) {
         sigaction(SIGCHLD, &act, &oldact);
     }
     {
-        // handle SIGHUP signal
-        struct sigaction act, oldact;
-        act.sa_handler = &mSignalHandler;
-        sigaction(SIGHUP, &act, &oldact);
+        // Ignore SIGHUP so detaching or closing the UI app never stops the background manager
+        signal(SIGHUP, SIG_IGN);
     }
     {
         // handle SIGINT signal
@@ -325,6 +323,54 @@ int main(int argc, const char *argv[]) {
     // Open a passive local probe port for clients to detect availability.
     // IPv4 127.0.0.1:46751, no response; accept and close.
     openLocalDummyService(kTvAlivePort);
+
+    // Hang detector: probe MediaTransferServer (127.0.0.1:5910) every 25s; if frozen 3x in a row, restart server
+    static int sHangFails = 0;
+    dispatch_source_t healthTimer =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(healthTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+                              (uint64_t)(25 * NSEC_PER_SEC), (uint64_t)(2 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(healthTimer, ^{
+        pid_t child = [gWatchDog processIdentifier];
+        if (child <= 1) {
+            sHangFails = 0;
+            return;
+        }
+        int pfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (pfd < 0)
+            return;
+        struct timeval tv = {2, 0};
+        setsockopt(pfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(pfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in paddr;
+        memset(&paddr, 0, sizeof(paddr));
+        paddr.sin_len = sizeof(paddr);
+        paddr.sin_family = AF_INET;
+        paddr.sin_port = htons(5910);
+        paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        BOOL alive = NO;
+        if (connect(pfd, (struct sockaddr *)&paddr, sizeof(paddr)) == 0) {
+            const char *req = "GET /api/ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            if (send(pfd, req, strlen(req), 0) > 0) {
+                char rbuf[64];
+                if (recv(pfd, rbuf, sizeof(rbuf), 0) > 0) {
+                    alive = YES;
+                }
+            }
+        }
+        close(pfd);
+        if (alive) {
+            sHangFails = 0;
+        } else {
+            sHangFails++;
+            if (sHangFails >= 3) {
+                fprintf(stderr, "[health-check] trollvncserver (pid=%d) unresponsive 3x -> restarting\n", child);
+                sHangFails = 0;
+                kill(child, SIGKILL);
+            }
+        }
+    });
+    dispatch_resume(healthTimer);
 
     CFRunLoopRun();
     @autoreleasepool {

@@ -13,6 +13,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Photos/Photos.h>
+#import <UIKit/UIKit.h>
 
 #import <arpa/inet.h>
 #import <errno.h>
@@ -25,8 +26,11 @@
 static int gMediaListenFD = -1;
 static dispatch_source_t gMediaAcceptSource = nil;
 static dispatch_queue_t gMediaQueue = nil;
+static dispatch_semaphore_t gMediaConnSem = nil;
 static int gMediaPort = 5910;
 static int gMediaVncPort = 5901;
+static NSInteger gCachedClipChangeCount = -1;
+static NSString *gCachedClipText = @"";
 
 static NSString *const kDownloadsDir = @"/var/mobile/Media/Downloads/TrollVNC";
 static NSString *const kTempDir = @"/var/mobile/Library/Caches/TrollVNCPlus";
@@ -374,10 +378,20 @@ static void handleDownloadPhoto(int fd, NSDictionary<NSString *, NSString *> *qu
 }
 
 static void handleGetClipboard(int fd) {
-    __block NSString *text = @"";
-    dispatch_sync(dispatch_get_main_queue(), ^{
-        text = [[ClipboardManager sharedManager] currentString] ?: @"";
+    // Non-blocking with 1.5s timeout + changeCount cache to prevent main-queue deadlocks & XPC spam
+    __block NSString *text = gCachedClipText ?: @"";
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIPasteboard *pb = [UIPasteboard generalPasteboard];
+        NSInteger cc = pb.changeCount;
+        if (cc != gCachedClipChangeCount) {
+            gCachedClipChangeCount = cc;
+            gCachedClipText = [pb.string copy] ?: @"";
+        }
+        text = gCachedClipText ?: @"";
+        dispatch_semaphore_signal(sem);
     });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
     sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"text" : text});
 }
 
@@ -411,9 +425,14 @@ static void handleSetClipboard(int fd,
     }
 
     NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
-    dispatch_sync(dispatch_get_main_queue(), ^{
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
         [[ClipboardManager sharedManager] setStringFromRemote:text];
+        gCachedClipText = [text copy];
+        gCachedClipChangeCount = [UIPasteboard generalPasteboard].changeCount;
+        dispatch_semaphore_signal(sem);
     });
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
     sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"length" : @(text.length)});
 }
 
@@ -714,6 +733,7 @@ void tvStartMediaTransferServer(NSString * _Nullable bindHost, int mediaPort, in
     }
 
     gMediaListenFD = fd;
+    gMediaConnSem = dispatch_semaphore_create(8);
     gMediaQueue = dispatch_queue_create("com.trollvncplus.mediatransfer", DISPATCH_QUEUE_CONCURRENT);
     gMediaAcceptSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, gMediaQueue);
 
@@ -727,12 +747,18 @@ void tvStartMediaTransferServer(NSString * _Nullable bindHost, int mediaPort, in
                     break;
                 break;
             }
+            // Prevent GCD thread pool exhaustion under long-running load
+            if (dispatch_semaphore_wait(gMediaConnSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) != 0) {
+                close(cfd);
+                continue;
+            }
             int cflags = fcntl(cfd, F_GETFL, 0);
             if (cflags != -1)
                 fcntl(cfd, F_SETFL, cflags & ~O_NONBLOCK);
 
             dispatch_async(gMediaQueue, ^{
                 handleClientConnection(cfd);
+                dispatch_semaphore_signal(gMediaConnSem);
             });
         }
     });
