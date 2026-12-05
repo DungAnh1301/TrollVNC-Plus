@@ -94,7 +94,7 @@ static double gWheelDurBase = 0.05;       // duration base seconds
 static double gWheelDurK = 0.00016;       // duration factor applied to sqrt(distance)
 static double gWheelDurMin = 0.05;        // duration clamp min
 static double gWheelDurMax = 0.14;        // duration clamp max
-static BOOL gWheelNaturalDir = NO;        // natural scroll direction (invert delta)
+static BOOL gWheelNaturalDir = YES;       // Windows-standard wheel direction by default (wheel down -> swipe up / scroll down)
 
 // Modifier mapping scheme: 0 = standard (Alt->Option, Meta/Super->Command), 1 = Alt-as-Command
 static int gModMapScheme = 0;

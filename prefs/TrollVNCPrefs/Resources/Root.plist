@@ -114,6 +114,18 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>defaults</key>
+			<string>com.82flex.trollvnc</string>
+			<key>key</key>
+			<string>NaturalScroll</string>
+			<key>label</key>
+			<string>Chuẩn con lăn Windows</string>
+			<key>default</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSLinkListCell</string>
 			<key>defaults</key>
 			<string>com.82flex.trollvnc</string>
