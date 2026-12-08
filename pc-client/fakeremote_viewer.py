@@ -1790,18 +1790,36 @@ class FakeRemoteViewer(QMainWindow):
 
         root.addWidget(self.tb_widget)
 
-        # --- Slim Split Status Strip (22px): Left = concise Log | Right = Active RRS ---
+        # --- Slim Split Status Strip (22px): Left = concise Log / full-column Progress | Right = Active RRS ---
         self.st_widget = QWidget()
         self.st_widget.setFixedHeight(22)
         self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
         st = QHBoxLayout(self.st_widget)
         st.setContentsMargins(8, 2, 8, 2)
         st.setSpacing(6)
+
+        left_st = QWidget()
+        left_st.setStyleSheet("background: transparent; border: none;")
+        left_lay = QHBoxLayout(left_st)
+        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setSpacing(0)
+
         self.status_lbl = QLabel("Đang tìm iPhone...")
         self.status_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
         self.status_lbl.setMinimumWidth(0)
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        st.addWidget(self.status_lbl, 1)
+        left_lay.addWidget(self.status_lbl, 1)
+
+        self.progress = QProgressBar()
+        self.progress.setFixedHeight(15)
+        self.progress.setMinimumWidth(0)
+        self.progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.progress.setFormat("Đang gửi... %p%")
+        self.progress.setValue(0)
+        self.progress.hide()
+        left_lay.addWidget(self.progress, 1)
+
+        st.addWidget(left_st, 1)
 
         st_div = QFrame()
         st_div.setFrameShape(QFrame.VLine)
@@ -1830,12 +1848,6 @@ class FakeRemoteViewer(QMainWindow):
         self.fake_badge.clicked.connect(self.open_syslog_dialog)
         self.fake_badge.hide()
         st.addWidget(self.fake_badge)
-
-        self.progress = QProgressBar()
-        self.progress.setFixedSize(64, 14)
-        self.progress.setValue(0)
-        self.progress.hide()
-        st.addWidget(self.progress)
         root.addWidget(self.st_widget)
 
         # --- Native Single-Process Qt6 VNC Viewport (zero vnc_core.exe, zero minimize black-screen bugs) ---
@@ -2545,8 +2557,7 @@ class FakeRemoteViewer(QMainWindow):
             return
         self._current_upload_delete_paths = list(valid) if delete_after else []
         self._current_upload_tag = source_tag
-        self.progress.setValue(0)
-        self.progress.show()
+        self._set_progress_visible(True, f"[{source_tag}] %p%" if source_tag else "Đang gửi... %p%")
         self.worker = UploadWorker(
             host=host,
             port=port,
@@ -2561,8 +2572,18 @@ class FakeRemoteViewer(QMainWindow):
         self.worker.done_signal.connect(self._on_upload_done)
         self.worker.start()
 
+    def _set_progress_visible(self, visible: bool, fmt: str = "Đang gửi... %p%"):
+        if visible:
+            self.progress.setFormat(fmt)
+            self.progress.setValue(0)
+            self.status_lbl.hide()
+            self.progress.show()
+        else:
+            self.progress.hide()
+            self.status_lbl.show()
+
     def _on_upload_done(self, ok: int, fail: int):
-        self.progress.hide()
+        self._set_progress_visible(False)
         for tp_file in list(self._temp_paste_files):
             try:
                 if os.path.exists(tp_file):
@@ -2599,12 +2620,11 @@ class FakeRemoteViewer(QMainWindow):
     def start_download(self, url: str, dest: str):
         if self.worker and self.worker.isRunning():
             return
-        self.progress.setValue(0)
-        self.progress.show()
+        self._set_progress_visible(True, "Đang tải... %p%")
         self.worker = DownloadWorker(url, dest)
         self.worker.log_signal.connect(self.add_log)
         self.worker.progress_signal.connect(self.progress.setValue)
-        self.worker.done_signal.connect(lambda ok, info: (self.progress.hide(), self.add_log(info)))
+        self.worker.done_signal.connect(lambda ok, info: (self._set_progress_visible(False), self.add_log(info)))
         self.worker.start()
 
     def toggle_syslog_watcher(self):
