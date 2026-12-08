@@ -84,6 +84,17 @@ user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
 user32.RegisterHotKey.restype = wt.BOOL
 user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
 user32.UnregisterHotKey.restype = wt.BOOL
+user32.GetClipboardSequenceNumber.argtypes = []
+user32.GetClipboardSequenceNumber.restype = wt.DWORD
+user32.OpenClipboard.argtypes = [wt.HWND]
+user32.OpenClipboard.restype = wt.BOOL
+user32.CloseClipboard.argtypes = []
+user32.CloseClipboard.restype = wt.BOOL
+user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+user32.IsClipboardFormatAvailable.restype = wt.BOOL
+user32.GetClipboardData.argtypes = [wt.UINT]
+user32.GetClipboardData.restype = wt.HANDLE
+CF_UNICODETEXT = 13
 GA_ROOT = 2
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
@@ -95,6 +106,10 @@ HOTKEY_ID_QR = 9001
 HOTKEY_ID_CAPCUT = 9002
 HOTKEY_ID_SHOT = 9003
 kernel32 = ctypes.windll.kernel32
+kernel32.GlobalLock.argtypes = [wt.HANDLE]
+kernel32.GlobalLock.restype = ctypes.c_void_p
+kernel32.GlobalUnlock.argtypes = [wt.HANDLE]
+kernel32.GlobalUnlock.restype = wt.BOOL
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
 WS_CAPTION = 0x00C00000
@@ -1414,6 +1429,12 @@ class FakeRemoteViewer(QMainWindow):
 
         self._last_pushed_clip = ""
         self._last_ios_clip = ""
+        self._clip_lock = threading.Lock()
+        self._clip_push_gen = 0
+        self._clip_push_inflight = 0
+        self._last_pc_clip_ts = 0.0
+        self._last_win_clip_seq = int(user32.GetClipboardSequenceNumber() or 0)
+        self._last_seen_rrs_key = ""
         self._suppress_pc_clip_event = False
         self._clip_poll_busy = False
         self._rrs_poll_busy = False
@@ -1450,10 +1471,13 @@ class FakeRemoteViewer(QMainWindow):
         if mode_idx >= 0:
             self.mode_combo.setCurrentIndex(mode_idx)
 
-        # 2-way PC <-> iPhone UTF-8 clipboard sync (paused when minimized/disconnected to keep USB rock-solid)
+        # 2-way PC <-> iPhone UTF-8 clipboard sync (Win32 sequence watcher + delivery confirmation + pre-paste sync)
         self.ios_clip_received.connect(self._apply_ios_clipboard_to_pc)
         self.reconnect_ready.connect(self._on_reconnect_ready)
         QApplication.clipboard().dataChanged.connect(self._on_pc_clipboard_changed)
+        self._win_clip_timer = QTimer(self)
+        self._win_clip_timer.timeout.connect(self._check_win32_clipboard_seq)
+        self._win_clip_timer.start(350)
         self._clip_pull_timer = QTimer(self)
         self._clip_pull_timer.timeout.connect(self._poll_ios_clipboard)
         self._clip_pull_timer.start(1500)
@@ -1851,7 +1875,12 @@ class FakeRemoteViewer(QMainWindow):
         root.addWidget(self.st_widget)
 
         # --- Native Single-Process Qt6 VNC Viewport (zero vnc_core.exe, zero minimize black-screen bugs) ---
-        self.viewport = NativeVNCViewport(self, paste_media_handler=self._try_paste_clipboard_media)
+        self.viewport = NativeVNCViewport(
+            self,
+            paste_media_handler=self._try_paste_clipboard_media,
+            pre_paste_text_handler=self._sync_pc_clipboard_before_paste,
+            interact_sync_handler=self._sync_pc_clipboard_on_interact,
+        )
         self.viewport.fb_resized.connect(self._on_vnc_fb_resized)
         self.viewport.connected_signal.connect(self._on_vnc_connected)
         self.viewport.disconnected_signal.connect(self._on_vnc_disconnected)
@@ -1983,33 +2012,145 @@ class FakeRemoteViewer(QMainWindow):
         if hasattr(self, "overlay") and self.overlay.isVisible():
             self.overlay.setGeometry(self._viewport_global_rect())
 
-    def _on_pc_clipboard_changed(self):
-        if self._suppress_pc_clip_event:
-            return
-        text = QApplication.clipboard().text()
-        if not text or text == self._last_pushed_clip:
-            return
-        self._last_pushed_clip = text
-        self._last_ios_clip = text
-        self._push_clipboard_async(text)
+    def _read_pc_clipboard_text(self) -> str:
+        """Read live Windows UTF-16 clipboard directly via Win32 (bypasses Qt unfocused cache), with QClipboard fallback."""
+        if user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            for _ in range(3):
+                if user32.OpenClipboard(0):
+                    try:
+                        h_data = user32.GetClipboardData(CF_UNICODETEXT)
+                        if h_data:
+                            ptr = kernel32.GlobalLock(h_data)
+                            if ptr:
+                                try:
+                                    raw = ctypes.wstring_at(ptr)
+                                    return raw.replace("\r\n", "\n")
+                                finally:
+                                    kernel32.GlobalUnlock(h_data)
+                    except Exception:
+                        pass
+                    finally:
+                        user32.CloseClipboard()
+                    break
+                time.sleep(0.008)
+        try:
+            txt = QApplication.clipboard().text() or ""
+            return txt.replace("\r\n", "\n")
+        except Exception:
+            return ""
 
-    def _push_clipboard_async(self, text: str):
-        host, port, _ = self.resolve_endpoint("media")
-        if not host:
+    def _check_win32_clipboard_seq(self):
+        if self._suppress_pc_clip_event or self._closing:
             return
+        seq = int(user32.GetClipboardSequenceNumber() or 0)
+        if seq and seq != self._last_win_clip_seq:
+            self._last_win_clip_seq = seq
+            self._handle_pc_clipboard_update(retry_count=2)
+
+    def _on_pc_clipboard_changed(self):
+        if self._suppress_pc_clip_event or self._closing:
+            return
+        self._last_win_clip_seq = int(user32.GetClipboardSequenceNumber() or 0)
+        self._handle_pc_clipboard_update(retry_count=2)
+
+    def _handle_pc_clipboard_update(self, retry_count: int = 0):
+        if self._suppress_pc_clip_event or self._closing:
+            return
+        text = self._read_pc_clipboard_text()
+        if not text:
+            if retry_count > 0 and user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+                QTimer.singleShot(70, lambda rc=retry_count - 1: self._handle_pc_clipboard_update(rc))
+            return
+        with self._clip_lock:
+            if text == self._last_pushed_clip:
+                return
+            self._clip_push_gen += 1
+            gen = self._clip_push_gen
+            self._last_pc_clip_ts = time.monotonic()
+        self._push_clipboard_async(text, gen)
+
+    def _sync_pc_clipboard_on_interact(self):
+        """When user focuses or clicks into iPhone screen, push any unconfirmed PC clipboard text immediately."""
+        if self._suppress_pc_clip_event or self._closing:
+            return
+        self._last_win_clip_seq = int(user32.GetClipboardSequenceNumber() or 0)
+        text = self._read_pc_clipboard_text()
+        if not text:
+            return
+        with self._clip_lock:
+            if text == self._last_pushed_clip:
+                return
+            self._clip_push_gen += 1
+            gen = self._clip_push_gen
+            self._last_pc_clip_ts = time.monotonic()
+        self._push_clipboard_async(text, gen)
+
+    def _sync_pc_clipboard_before_paste(self):
+        """Guaranteed synchronous push right before Ctrl+V (~15-25ms over USB) so iOS UIPasteboard is always fresh."""
+        if self._closing:
+            return
+        text = self._read_pc_clipboard_text()
+        if not text:
+            return
+        host, port, _ = self.resolve_endpoint("media")
+        if not host or not port:
+            return
+        with self._clip_lock:
+            self._clip_push_gen += 1
+            gen = self._clip_push_gen
+            self._last_pc_clip_ts = time.monotonic()
+            self._clip_push_inflight += 1
+        url = f"http://{host}:{port}/api/clipboard"
+        try:
+            r = requests.post(
+                url,
+                data=text.encode("utf-8"),
+                headers={"Content-Type": "text/plain; charset=utf-8"},
+                timeout=0.75,
+            )
+            if r.status_code == 200:
+                with self._clip_lock:
+                    if gen == self._clip_push_gen:
+                        self._last_pushed_clip = text
+                        self._last_ios_clip = text
+        except Exception:
+            pass
+        finally:
+            with self._clip_lock:
+                self._clip_push_inflight = max(0, self._clip_push_inflight - 1)
+
+    def _push_clipboard_async(self, text: str, gen: int | None = None):
+        host, port, _ = self.resolve_endpoint("media")
+        if not host or not port:
+            return
+        if gen is None:
+            with self._clip_lock:
+                self._clip_push_gen += 1
+                gen = self._clip_push_gen
+                self._last_pc_clip_ts = time.monotonic()
         url = f"http://{host}:{port}/api/clipboard"
         payload = text.encode("utf-8")
+        with self._clip_lock:
+            self._clip_push_inflight += 1
 
         def _send():
             try:
-                requests.post(
+                r = requests.post(
                     url,
                     data=payload,
                     headers={"Content-Type": "text/plain; charset=utf-8"},
-                    timeout=2,
+                    timeout=2.0,
                 )
+                if r.status_code == 200:
+                    with self._clip_lock:
+                        if gen == self._clip_push_gen:
+                            self._last_pushed_clip = text
+                            self._last_ios_clip = text
             except Exception:
                 pass
+            finally:
+                with self._clip_lock:
+                    self._clip_push_inflight = max(0, self._clip_push_inflight - 1)
 
         threading.Thread(target=_send, daemon=True).start()
 
@@ -2022,6 +2163,10 @@ class FakeRemoteViewer(QMainWindow):
             return
         if not self.viewport.is_connected():
             return
+        with self._clip_lock:
+            if self._clip_push_inflight > 0 or (time.monotonic() - self._last_pc_clip_ts) < 1.8:
+                return
+            poll_gen = self._clip_push_gen
         host, port, _ = self.resolve_endpoint("media")
         if not host:
             return
@@ -2034,11 +2179,26 @@ class FakeRemoteViewer(QMainWindow):
                 if r.status_code == 200:
                     data = r.json()
                     if data.get("ok"):
-                        ios_text = data.get("text", "")
-                        if ios_text and ios_text != self._last_ios_clip and ios_text != self._last_pushed_clip:
-                            self._last_ios_clip = ios_text
-                            self._last_pushed_clip = ios_text
-                            self.ios_clip_received.emit(ios_text)
+                        ios_text = (data.get("text") or "").replace("\r\n", "\n")
+                        emit_text = None
+                        with self._clip_lock:
+                            # Discard stale poll if PC clipboard changed or pushed while GET was in flight
+                            if (
+                                poll_gen != self._clip_push_gen
+                                or self._clip_push_inflight > 0
+                                or (time.monotonic() - self._last_pc_clip_ts) < 1.8
+                            ):
+                                return
+                            if not ios_text:
+                                # iOS pasteboard was wiped/cleared (e.g. FakeInfo wipe): unlatch PC push state!
+                                self._last_pushed_clip = ""
+                                self._last_ios_clip = ""
+                            elif ios_text != self._last_ios_clip and ios_text != self._last_pushed_clip:
+                                self._last_ios_clip = ios_text
+                                self._last_pushed_clip = ios_text
+                                emit_text = ios_text
+                        if emit_text:
+                            self.ios_clip_received.emit(emit_text)
             except Exception:
                 pass
             finally:
@@ -2050,6 +2210,7 @@ class FakeRemoteViewer(QMainWindow):
         self._suppress_pc_clip_event = True
         try:
             QApplication.clipboard().setText(text)
+            self._last_win_clip_seq = int(user32.GetClipboardSequenceNumber() or 0)
         finally:
             self._suppress_pc_clip_event = False
 
@@ -2132,8 +2293,11 @@ class FakeRemoteViewer(QMainWindow):
         self.viewport.keyReleaseEvent(event)
 
     def changeEvent(self, event):
-        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
-            self.viewport.release_modifiers()
+        if event.type() == QEvent.ActivationChange:
+            if not self.isActiveWindow():
+                self.viewport.release_modifiers()
+            else:
+                self._sync_pc_clipboard_on_interact()
         super().changeEvent(event)
 
     def focusOutEvent(self, event):
@@ -2349,6 +2513,8 @@ class FakeRemoteViewer(QMainWindow):
         self.status_lbl.setToolTip(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
         self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
         self.viewport.setFocus()
+        with self._clip_lock:
+            self._last_pushed_clip = ""
         self._poll_active_rrs()
         if self._upload_queue and not (self.worker and self.worker.isRunning()):
             QTimer.singleShot(300, self._drain_upload_queue)
@@ -2385,6 +2551,11 @@ class FakeRemoteViewer(QMainWindow):
                     rrs_name = str(data.get("rrsName") or "").strip()
                     rrs_id = str(data.get("rrsId") or "").strip()
                     disp = str(data.get("display") or "").strip()
+                    rrs_key = f"{rrs_id}|{disp}"
+                    if rrs_key != self._last_seen_rrs_key:
+                        self._last_seen_rrs_key = rrs_key
+                        with self._clip_lock:
+                            self._last_pushed_clip = ""
                     if disp:
                         tip = f"Đang chạy RRS: {rrs_name} ({rrs_id})" if (rrs_name and rrs_id) else f"Đang chạy RRS: {disp}"
                         self.rrs_updated.emit(f"🟢 RRS: {disp}", "#34d399", tip)
@@ -2691,6 +2862,8 @@ class FakeRemoteViewer(QMainWindow):
         self._unregister_global_hotkeys()
         self._remember_window_geometry()
         self._closing = True
+        if hasattr(self, "_win_clip_timer"):
+            self._win_clip_timer.stop()
         self._clip_pull_timer.stop()
         self._reconnect_timer.stop()
         self._capcut_timer.stop()

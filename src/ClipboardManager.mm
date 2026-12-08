@@ -27,6 +27,15 @@
 
 static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.notify.changed";
 
+static inline UIPasteboard *tvResolveGeneralPasteboard(BOOL createIfNeeded) {
+    if (createIfNeeded) {
+        UIPasteboard *pb = [UIPasteboard pasteboardWithName:UIPasteboardNameGeneral create:YES];
+        if (pb)
+            return pb;
+    }
+    return [UIPasteboard generalPasteboard];
+}
+
 @interface ClipboardManager ()
 @property(nonatomic, assign) int notifyToken;
 @property(nonatomic, assign, getter=isStarted) BOOL started;
@@ -143,16 +152,23 @@ static NSString *const kPasteboardDarwinNotification = @"com.apple.pasteboard.no
     if (!text)
         return;
 
-    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    // Use create:YES so com.apple.UIKit.pboard.general is recreated even right after a Pasteboard cache wipe
+    UIPasteboard *pb = tvResolveGeneralPasteboard(YES);
 
-    // Baseline before set; and mark suppression to avoid echo
-    self.lastLocalSetBaselineCount = pb.changeCount;
+    // Baseline before set; suppress the single resulting system Darwin notification to avoid echo
+    NSInteger baseline = pb.changeCount;
+    self.lastLocalSetBaselineCount = baseline;
     self.lastSetValue = [text copy];
-    self.suppressNextCallbacks = 2; // 1 for immediate local callback, 1 for following system notify
+    self.suppressNextCallbacks = 1;
     TVLog("Remote setString length=%lu, baseline=%ld, suppression=%ld", (unsigned long)text.length,
           (long)self.lastLocalSetBaselineCount, (long)self.suppressNextCallbacks);
 
     [pb setString:text];
+    if (pb.changeCount == baseline) {
+        // Fallback explicit UTF-8 item dictionary in case background daemon setString: no-oped on fresh pasted session
+        pb = tvResolveGeneralPasteboard(YES);
+        [pb setItems:@[ @{@"public.utf8-plain-text" : text} ] options:@{}];
+    }
     // Do NOT proactively callback: remote already has the content
 }
 

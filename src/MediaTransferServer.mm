@@ -31,6 +31,7 @@ static int gMediaPort = 5910;
 static int gMediaVncPort = 5901;
 static NSInteger gCachedClipChangeCount = -1;
 static NSString *gCachedClipText = @"";
+static CFAbsoluteTime gLastClipVerifyTime = 0;
 
 static NSString *const kFallbackDownloadsDir = @"/var/mobile/Media/Downloads/fakeRemote";
 static NSString *const kTempDir = @"/var/mobile/Library/Caches/TrollVNCPlus";
@@ -447,15 +448,17 @@ static void handleDownloadPhoto(int fd, NSDictionary<NSString *, NSString *> *qu
 }
 
 static void handleGetClipboard(int fd) {
-    // Non-blocking with 1.5s timeout + changeCount cache to prevent main-queue deadlocks & XPC spam
+    // Non-blocking with 1.5s timeout + changeCount cache (re-verified every 4s to detect wipes/expiration)
     __block NSString *text = gCachedClipText ?: @"";
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         NSInteger cc = pb.changeCount;
-        if (cc != gCachedClipChangeCount) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (cc != gCachedClipChangeCount || (now - gLastClipVerifyTime) > 4.0) {
             gCachedClipChangeCount = cc;
             gCachedClipText = [pb.string copy] ?: @"";
+            gLastClipVerifyTime = now;
         }
         text = gCachedClipText ?: @"";
         dispatch_semaphore_signal(sem);
@@ -494,15 +497,19 @@ static void handleSetClipboard(int fd,
     }
 
     NSString *text = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] ?: @"";
+    __block NSInteger finalCC = -1;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[ClipboardManager sharedManager] setStringFromRemote:text];
+        UIPasteboard *pb = [UIPasteboard pasteboardWithName:UIPasteboardNameGeneral create:YES] ?: [UIPasteboard generalPasteboard];
+        finalCC = pb.changeCount;
         gCachedClipText = [text copy];
-        gCachedClipChangeCount = [UIPasteboard generalPasteboard].changeCount;
+        gCachedClipChangeCount = finalCC;
+        gLastClipVerifyTime = CFAbsoluteTimeGetCurrent();
         dispatch_semaphore_signal(sem);
     });
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"length" : @(text.length)});
+    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"length" : @(text.length), @"changeCount" : @(finalCC)});
 }
 
 static void handleUpload(int fd,

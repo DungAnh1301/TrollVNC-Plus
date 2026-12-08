@@ -463,9 +463,17 @@ class NativeVNCViewport(QWidget):
 
     _frame_ready = Signal()
 
-    def __init__(self, parent: QWidget | None = None, paste_media_handler=None):
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        paste_media_handler=None,
+        pre_paste_text_handler=None,
+        interact_sync_handler=None,
+    ):
         super().__init__(parent)
         self._paste_media_handler = paste_media_handler
+        self._pre_paste_text_handler = pre_paste_text_handler
+        self._interact_sync_handler = interact_sync_handler
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
@@ -569,6 +577,8 @@ class NativeVNCViewport(QWidget):
         return mask
 
     def mousePressEvent(self, event):
+        if self._interact_sync_handler:
+            self._interact_sync_handler()
         self.setFocus(Qt.MouseFocusReason)
         self._button_mask = self._qt_buttons_to_mask(event.buttons())
         x, y = self._widget_to_fb(event.position().toPoint())
@@ -598,10 +608,17 @@ class NativeVNCViewport(QWidget):
         event.accept()
 
     def keyPressEvent(self, event):
-        if (event.modifiers() & Qt.ControlModifier) and event.key() == Qt.Key_V:
+        has_ctrl = bool(event.modifiers() & Qt.ControlModifier)
+        if has_ctrl and event.key() == Qt.Key_V:
             if self._paste_media_handler and self._paste_media_handler():
                 event.accept()
                 return
+            if self._pre_paste_text_handler:
+                self._pre_paste_text_handler()
+        if has_ctrl and (Qt.Key_A <= event.key() <= Qt.Key_Z):
+            # If user held Ctrl before focusing fakeRemote window, ensure Left-Control (iOS Cmd) is down first
+            if 0xFFE3 not in self._client._held_keys and 0xFFE4 not in self._client._held_keys:
+                self._client.send_key(0xFFE3, True)
         ks = qt_event_to_keysym(event)
         if ks is not None:
             self._client.send_key(ks, True)
