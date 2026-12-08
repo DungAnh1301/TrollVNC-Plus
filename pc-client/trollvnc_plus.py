@@ -644,6 +644,64 @@ class UploadWorker(QThread):
         self.done_signal.emit(ok_count, fail_count)
 
 
+_IPHONE_MODEL_MAP = {
+    "iPhone8,1": "6s", "iPhone8,2": "6s Plus", "iPhone8,4": "SE",
+    "iPhone9,1": "7", "iPhone9,2": "7 Plus", "iPhone9,3": "7", "iPhone9,4": "7 Plus",
+    "iPhone10,1": "8", "iPhone10,2": "8 Plus", "iPhone10,3": "X",
+    "iPhone10,4": "8", "iPhone10,5": "8 Plus", "iPhone10,6": "X",
+    "iPhone11,2": "XS", "iPhone11,4": "XS Max", "iPhone11,6": "XS Max", "iPhone11,8": "XR",
+    "iPhone12,1": "11", "iPhone12,3": "11 Pro", "iPhone12,5": "11 Pro Max", "iPhone12,8": "SE 2",
+    "iPhone13,1": "12 mini", "iPhone13,2": "12", "iPhone13,3": "12 Pro", "iPhone13,4": "12 Pro Max",
+    "iPhone14,2": "13 Pro", "iPhone14,3": "13 Pro Max", "iPhone14,4": "13 mini", "iPhone14,5": "13",
+    "iPhone14,6": "SE 3", "iPhone14,7": "14", "iPhone14,8": "14 Plus",
+    "iPhone15,2": "14 Pro", "iPhone15,3": "14 Pro Max", "iPhone15,4": "15", "iPhone15,5": "15 Plus",
+    "iPhone16,1": "15 Pro", "iPhone16,2": "15 Pro Max",
+    "iPhone17,1": "16 Pro", "iPhone17,2": "16 Pro Max", "iPhone17,3": "16", "iPhone17,4": "16 Plus",
+}
+
+
+def usbmux_query_device_info(dev_id: int, timeout: float = 1.2) -> dict:
+    """Query iPhone DeviceName, ProductType, ProductVersion over USB lockdownd (port 62078), zero external deps."""
+    out = {"name": "", "model": "", "ios_version": ""}
+    try:
+        s = usbmux_connect_device(dev_id, 62078, timeout=timeout)
+    except Exception:
+        return out
+    try:
+        s.settimeout(timeout)
+        for key, out_key in (("DeviceName", "name"), ("ProductType", "model"), ("ProductVersion", "ios_version")):
+            req = plistlib.dumps({"Request": "GetValue", "Key": key})
+            s.sendall(struct.pack(">I", len(req)) + req)
+            hdr = b""
+            while len(hdr) < 4:
+                c = s.recv(4 - len(hdr))
+                if not c:
+                    return out
+                hdr += c
+            n = struct.unpack(">I", hdr)[0]
+            if n <= 0 or n > 1_048_576:
+                return out
+            body = b""
+            while len(body) < n:
+                c = s.recv(n - len(body))
+                if not c:
+                    return out
+                body += c
+            val = plistlib.loads(body).get("Value", "")
+            if isinstance(val, str):
+                out[out_key] = val.strip()
+        if out["model"] in _IPHONE_MODEL_MAP:
+            out["model"] = _IPHONE_MODEL_MAP[out["model"]]
+    except Exception:
+        pass
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    return out
+
+
 class ScanDevicesWorker(QThread):
     found_signal = Signal(list)
     log_signal = Signal(str)
@@ -688,17 +746,34 @@ class ScanDevicesWorker(QThread):
                     except Exception:
                         pass
                 if has_vnc or has_media:
-                    tag = "fakeRemote (USB)" if has_media else "Chỉ có VNC (USB)"
+                    info = usbmux_query_device_info(dev_id)
+                    dev_name = info.get("name", "")
+                    model = info.get("model", "")
+                    ios_ver = info.get("ios_version", "")
+                    if dev_name:
+                        if model and ios_ver:
+                            label = f"{dev_name} · {model} ({ios_ver})"
+                        elif ios_ver:
+                            label = f"{dev_name} ({ios_ver})"
+                        else:
+                            label = dev_name
+                    elif model and ios_ver:
+                        label = f"iPhone {model} ({ios_ver})"
+                    else:
+                        label = short_udid
                     devices.append(
                         {
                             "key": f"usb:{udid}",
                             "mode": "usb",
                             "device_id": dev_id,
                             "udid": udid,
+                            "name": dev_name,
+                            "model": model,
+                            "ios_version": ios_ver,
                             "ip": "127.0.0.1",
                             "vnc": has_vnc,
                             "media": has_media,
-                            "label": f"[USB] {short_udid}  —  {tag}",
+                            "label": label,
                         }
                     )
 
