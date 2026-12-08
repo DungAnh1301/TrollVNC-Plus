@@ -823,7 +823,7 @@ class ScanDevicesWorker(QThread):
                         "ip": ip,
                         "vnc": info["vnc"],
                         "media": info["media"],
-                        "label": f"[Wi-Fi] {ip}  —  {tag}",
+                        "label": ip if info["media"] else f"{ip} (VNC)",
                     }
                 )
 

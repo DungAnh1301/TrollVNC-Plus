@@ -1684,19 +1684,19 @@ class FakeRemoteViewer(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # --- Slim Compact Toolbar (38px) ---
+        # --- Slim Compact Toolbar (34px) ---
         self.tb_widget = QWidget()
-        self.tb_widget.setFixedHeight(38)
+        self.tb_widget.setFixedHeight(34)
         self.tb_widget.setStyleSheet("background-color: #111827; border-bottom: 1px solid #1f2937;")
         tb = QHBoxLayout(self.tb_widget)
-        tb.setContentsMargins(6, 4, 6, 4)
-        tb.setSpacing(4)
+        tb.setContentsMargins(4, 3, 4, 3)
+        tb.setSpacing(3)
 
         self.mode_combo = QComboBox()
         self.mode_combo.setFocusPolicy(Qt.NoFocus)
-        self.mode_combo.setFixedWidth(54)
+        self.mode_combo.setFixedSize(42, 26)
         self.mode_combo.setStyleSheet(
-            "QComboBox { padding: 4px 6px; }"
+            "QComboBox { padding: 2px 4px; font-size: 11px; font-weight: 600; }"
             "QComboBox::drop-down { width: 0px; border: none; }"
         )
         self.mode_combo.addItem("USB", "usb")
@@ -1708,15 +1708,24 @@ class FakeRemoteViewer(QMainWindow):
         self.dev_combo = QComboBox()
         self.dev_combo.setEditable(False)
         self.dev_combo.setFocusPolicy(Qt.NoFocus)
-        self.dev_combo.setMinimumWidth(48)
+        self.dev_combo.setFixedHeight(26)
+        self.dev_combo.setMinimumWidth(60)
+        self.dev_combo.setStyleSheet(
+            "QComboBox { padding: 2px 6px; font-size: 11px; }"
+            "QComboBox::drop-down { width: 0px; border: none; }"
+        )
         self.dev_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.dev_combo.setMinimumContentsLength(10)
         self.dev_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.dev_combo.activated.connect(self._on_device_chosen)
         tb.addWidget(self.dev_combo, 1)
 
+        _tb_btn_css = "QToolButton { padding: 2px; font-size: 13px; }"
+
         self.scan_btn = QToolButton()
         self.scan_btn.setText("↻")
+        self.scan_btn.setFixedSize(28, 26)
+        self.scan_btn.setStyleSheet(_tb_btn_css)
         self.scan_btn.setFocusPolicy(Qt.NoFocus)
         self.scan_btn.setToolTip("Kết nối lại / Quét lại thiết bị")
         self.scan_btn.clicked.connect(self.reload_connection)
@@ -1724,7 +1733,9 @@ class FakeRemoteViewer(QMainWindow):
 
         self.qr_btn = QToolButton()
         self.qr_btn.setIcon(_make_qr_icon())
-        self.qr_btn.setIconSize(QSize(16, 16))
+        self.qr_btn.setIconSize(QSize(15, 15))
+        self.qr_btn.setFixedSize(28, 26)
+        self.qr_btn.setStyleSheet(_tb_btn_css)
         self.qr_btn.setFocusPolicy(Qt.NoFocus)
         self.qr_btn.setToolTip(
             "Chụp nhanh QR / Ảnh gửi sang iPhone\n"
@@ -1742,10 +1753,11 @@ class FakeRemoteViewer(QMainWindow):
             cap_ico = Path(__file__).resolve().parent / "capcut.png"
         if cap_ico.is_file():
             self.capcut_btn.setIcon(QIcon(str(cap_ico)))
-            self.capcut_btn.setIconSize(QSize(18, 18))
+            self.capcut_btn.setIconSize(QSize(16, 16))
         else:
             self.capcut_btn.setIcon(_make_capcut_icon())
-            self.capcut_btn.setIconSize(QSize(18, 18))
+            self.capcut_btn.setIconSize(QSize(16, 16))
+        self.capcut_btn.setFixedSize(28, 26)
         self.capcut_btn.setCheckable(True)
         self.capcut_btn.setFocusPolicy(Qt.NoFocus)
         self.capcut_btn.clicked.connect(self.toggle_capcut_auto_send)
@@ -1753,6 +1765,8 @@ class FakeRemoteViewer(QMainWindow):
 
         self.log_btn = QToolButton()
         self.log_btn.setText("📋")
+        self.log_btn.setFixedSize(28, 26)
+        self.log_btn.setStyleSheet(_tb_btn_css)
         self.log_btn.setCheckable(True)
         self.log_btn.setFocusPolicy(Qt.NoFocus)
         self.log_btn.setToolTip(
@@ -1767,6 +1781,8 @@ class FakeRemoteViewer(QMainWindow):
 
         self.setup_btn = QToolButton()
         self.setup_btn.setText("⚙")
+        self.setup_btn.setFixedSize(28, 26)
+        self.setup_btn.setStyleSheet(_tb_btn_css)
         self.setup_btn.setFocusPolicy(Qt.NoFocus)
         self.setup_btn.setToolTip("Cài đặt Album, CapCut Auto-Send, FFmpeg & Duyệt ảnh iPhone")
         self.setup_btn.clicked.connect(self.open_setup)
