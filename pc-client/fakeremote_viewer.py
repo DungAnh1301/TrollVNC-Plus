@@ -1607,7 +1607,7 @@ class FakeRemoteViewer(QMainWindow):
             }
             QComboBox::drop-down {
                 border: none;
-                width: 22px;
+                width: 14px;
             }
             QPushButton, QToolButton {
                 background-color: #161f30;
@@ -1694,7 +1694,11 @@ class FakeRemoteViewer(QMainWindow):
 
         self.mode_combo = QComboBox()
         self.mode_combo.setFocusPolicy(Qt.NoFocus)
-        self.mode_combo.setFixedWidth(58)
+        self.mode_combo.setFixedWidth(54)
+        self.mode_combo.setStyleSheet(
+            "QComboBox { padding: 4px 6px; }"
+            "QComboBox::drop-down { width: 0px; border: none; }"
+        )
         self.mode_combo.addItem("USB", "usb")
         self.mode_combo.addItem("Wi-Fi", "wifi")
         self.mode_combo.setToolTip("Chọn chế độ kết nối cố định (USB hoặc Wi-Fi — không bao giờ tự nhảy chế độ)")
