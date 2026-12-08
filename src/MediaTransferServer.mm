@@ -32,7 +32,7 @@ static int gMediaVncPort = 5901;
 static NSInteger gCachedClipChangeCount = -1;
 static NSString *gCachedClipText = @"";
 
-static NSString *const kDownloadsDir = @"/var/mobile/Media/Downloads/TrollVNC";
+static NSString *const kFallbackDownloadsDir = @"/var/mobile/Media/Downloads/fakeRemote";
 static NSString *const kTempDir = @"/var/mobile/Library/Caches/TrollVNCPlus";
 
 #pragma mark - Helpers
@@ -42,6 +42,43 @@ static void ensureDir(NSString *path) {
     if (![fm fileExistsAtPath:path]) {
         [fm createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
     }
+    if (getuid() == 0) {
+        chown(path.fileSystemRepresentation, 501, 501);
+        chmod(path.fileSystemRepresentation, 0755);
+    }
+}
+
+static NSString *resolveDownloadsDir(void) {
+    static NSString *sCachedDir = nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (sCachedDir.length > 0 && [fm fileExistsAtPath:[sCachedDir stringByDeletingLastPathComponent]]) {
+        ensureDir(sCachedDir);
+        return sCachedDir;
+    }
+
+    NSString *appGroupRoot = @"/private/var/mobile/Containers/Shared/AppGroup";
+    NSArray<NSString *> *uuids = [fm contentsOfDirectoryAtPath:appGroupRoot error:nil] ?: @[];
+    for (NSString *uuid in uuids) {
+        NSString *groupDir = [appGroupRoot stringByAppendingPathComponent:uuid];
+        NSString *metaPath = [groupDir stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+        if (![meta isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *ident = meta[@"MCMMetadataIdentifier"];
+        if ([ident isKindOfClass:[NSString class]] && [ident isEqualToString:@"group.com.apple.FileProvider.LocalStorage"]) {
+            NSString *fpStorage = [groupDir stringByAppendingPathComponent:@"File Provider Storage"];
+            NSString *dlRoot = [fpStorage stringByAppendingPathComponent:@"Downloads"];
+            ensureDir(dlRoot);
+            NSString *fakeRemoteDir = [dlRoot stringByAppendingPathComponent:@"fakeRemote"];
+            ensureDir(fakeRemoteDir);
+            sCachedDir = fakeRemoteDir;
+            return sCachedDir;
+        }
+    }
+
+    ensureDir(kFallbackDownloadsDir);
+    return kFallbackDownloadsDir;
 }
 
 static NSString *sanitizeFilename(NSString *name) {
@@ -235,7 +272,7 @@ static void handlePing(int fd) {
         @"vncPort" : @(gMediaVncPort),
         @"mediaPort" : @(gMediaPort),
         @"photosAuth" : @(authStatus),
-        @"filesDir" : kDownloadsDir,
+        @"filesDir" : resolveDownloadsDir(),
         @"uid" : @(getuid()),
     });
 }
@@ -287,14 +324,14 @@ static void handleListAlbums(int fd) {
 }
 
 static void handleListFiles(int fd) {
-    ensureDir(kDownloadsDir);
+    NSString *downloadsDir = resolveDownloadsDir();
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:kDownloadsDir error:nil] ?: @[];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:downloadsDir error:nil] ?: @[];
     NSMutableArray<NSDictionary *> *files = [NSMutableArray array];
     for (NSString *name in items) {
         if ([name hasPrefix:@"."])
             continue;
-        NSString *full = [kDownloadsDir stringByAppendingPathComponent:name];
+        NSString *full = [downloadsDir stringByAppendingPathComponent:name];
         NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
         if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular])
             continue;
@@ -306,12 +343,12 @@ static void handleListFiles(int fd) {
             @"mtime" : @(mtime ? (long long)[mtime timeIntervalSince1970] : 0),
         }];
     }
-    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"dir" : kDownloadsDir, @"files" : files});
+    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"dir" : downloadsDir, @"files" : files});
 }
 
 static void handleDownloadFile(int fd, NSDictionary<NSString *, NSString *> *query) {
     NSString *name = sanitizeFilename(query[@"name"]);
-    NSString *full = [kDownloadsDir stringByAppendingPathComponent:name];
+    NSString *full = [resolveDownloadsDir() stringByAppendingPathComponent:name];
     sendFileResponse(fd, full, name);
 }
 
@@ -573,16 +610,16 @@ static void handleUpload(int fd,
         return;
     }
 
-    // Save to Downloads/TrollVNC directory
-    ensureDir(kDownloadsDir);
+    // Save to On My iPhone -> Downloads -> fakeRemote (Files app LocalStorage)
+    NSString *downloadsDir = resolveDownloadsDir();
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *destPath = [kDownloadsDir stringByAppendingPathComponent:filename];
+    NSString *destPath = [downloadsDir stringByAppendingPathComponent:filename];
     if ([fm fileExistsAtPath:destPath]) {
         NSString *stem = filename.stringByDeletingPathExtension;
         NSString *stamp = [NSString stringWithFormat:@"%lld", (long long)[[NSDate date] timeIntervalSince1970]];
         NSString *newName = ext.length > 0 ? [NSString stringWithFormat:@"%@_%@.%@", stem, stamp, ext]
                                            : [NSString stringWithFormat:@"%@_%@", stem, stamp];
-        destPath = [kDownloadsDir stringByAppendingPathComponent:newName];
+        destPath = [downloadsDir stringByAppendingPathComponent:newName];
     }
 
     NSError *moveErr = nil;
@@ -593,6 +630,10 @@ static void handleUpload(int fd,
             @"error" : moveErr.localizedDescription ?: @"Failed to move file"
         });
         return;
+    }
+    if (getuid() == 0) {
+        chown(destPath.fileSystemRepresentation, 501, 501);
+        chmod(destPath.fileSystemRepresentation, 0644);
     }
 
     sendJSONResponse(fd, 200, @"OK", @{
