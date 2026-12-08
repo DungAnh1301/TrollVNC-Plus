@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import time
@@ -14,7 +15,7 @@ import urllib.parse
 from pathlib import Path
 
 import requests
-from PySide6.QtCore import Qt, QEvent, QTimer, QPoint, QRect, QSize, Signal
+from PySide6.QtCore import Qt, QEvent, QTimer, QPoint, QRect, QSize, Signal, QThread
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
@@ -752,6 +753,25 @@ def _make_qr_icon() -> QIcon:
     return QIcon(pm)
 
 
+def _make_capcut_icon() -> QIcon:
+    """Fallback crisp CapCut ribbon logo (white rounded square + black CapCut mark)."""
+    pm = QPixmap(24, 24)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#ffffff"))
+    p.drawRoundedRect(1, 1, 22, 22, 5, 5)
+    pen = QPen(QColor("#0b0f19"), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.drawLine(6, 7, 18, 17)
+    p.drawLine(6, 17, 18, 7)
+    p.drawLine(6, 7, 13, 7)
+    p.drawLine(6, 17, 13, 17)
+    p.end()
+    return QIcon(pm)
+
+
 class ScreenSnipOverlay(QWidget):
     """Full-desktop snipping overlay: drag-select any QR code or image on PC -> shoot straight to iPhone Photos."""
 
@@ -1207,12 +1227,156 @@ class SetupDialog(QDialog):
             self.viewer.start_download(url, dest)
 
 
+_SYSLOG_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_SYSLOG_FILTER_RE = re.compile(
+    r"XoaInfo|FakeInfoCore|paths-deny",
+    re.IGNORECASE,
+)
+_SYSLOG_BUNDLE_RE = re.compile(r"bundleIdentifier init:\s*([^\s,;]+)", re.IGNORECASE)
+
+
+class SyslogFakeWatcher(QThread):
+    """Out-of-process iOS syslog watcher via USB (pymobiledevice3) — zero footprint on target app."""
+
+    log_line = Signal(str)
+    status_badge = Signal(str, str)  # (text, hex_color)
+
+    def __init__(self, udid: str | None = None, parent=None):
+        super().__init__(parent)
+        self.udid = (udid or "").strip()
+        self._stop_evt = threading.Event()
+        self._proc: subprocess.Popen | None = None
+
+    def stop(self):
+        self._stop_evt.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def run(self):
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8:replace"
+
+        cmd = ["pymobiledevice3", "syslog", "live"]
+        if self.udid:
+            cmd.extend(["--udid", self.udid])
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=creationflags,
+            )
+        except FileNotFoundError:
+            self.status_badge.emit("NO pymobiledevice3", "#f59e0b")
+            self.log_line.emit("[ERR] Không tìm thấy pymobiledevice3 trong PATH")
+            return
+        except Exception as exc:
+            self.status_badge.emit("LOG ERR", "#f85149")
+            self.log_line.emit(f"[ERR] Không thể mở syslog: {exc}")
+            return
+
+        self.status_badge.emit("LOG: LIVE", "#38bdf8")
+        try:
+            assert self._proc.stdout is not None
+            for raw_line in self._proc.stdout:
+                if self._stop_evt.is_set():
+                    break
+                line = _SYSLOG_ANSI_RE.sub("", raw_line.decode("utf-8", errors="replace")).rstrip("\r\n")
+                if not line or not _SYSLOG_FILTER_RE.search(line):
+                    continue
+                self.log_line.emit(line)
+                low = line.lower()
+                if "{xoainfo.dylib}" not in low:
+                    continue
+                m = _SYSLOG_BUNDLE_RE.search(line)
+                if m:
+                    short_bundle = m.group(1).split(".")[-1][:18]
+                    self.status_badge.emit(f"FAKE: {short_bundle}", "#38bdf8")
+                elif "done init" in low:
+                    self.status_badge.emit("FAKE OK", "#3fb950")
+                elif "error" in low or "missing" in low or "fail" in low:
+                    self.status_badge.emit("FAKE ERR", "#f85149")
+        except Exception as exc:
+            if not self._stop_evt.is_set():
+                self.log_line.emit(f"[ERR] Luồng syslog dừng: {exc}")
+        finally:
+            self.stop()
+            if not self._stop_evt.is_set():
+                self.status_badge.emit("LOG: OFF", "#64748b")
+
+
+class SyslogPopupDialog(QDialog):
+    """Compact live viewer for filtered USB syslog lines."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("fakeRemote — FakeInfo USB Syslog")
+        self.resize(680, 400)
+        self._all_lines: list[str] = []
+        self._max_lines = 500
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        top = QHBoxLayout()
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("Lọc nhanh (vd: TikTok, SpeedTest, XoaInfo, Model...)")
+        self.filter_edit.textChanged.connect(self._refresh_view)
+        top.addWidget(self.filter_edit, 1)
+
+        clear_btn = QPushButton("Xóa")
+        clear_btn.clicked.connect(self.clear_logs)
+        top.addWidget(clear_btn)
+        lay.addLayout(top)
+
+        self.text = QTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setStyleSheet(
+            "background-color: #090d16; color: #cbd5e1; "
+            "font-family: Consolas, monospace; font-size: 11px;"
+        )
+        lay.addWidget(self.text, 1)
+
+    def append_line(self, line: str):
+        self._all_lines.append(line)
+        if len(self._all_lines) > self._max_lines:
+            self._all_lines = self._all_lines[-self._max_lines:]
+        flt = self.filter_edit.text().strip().lower()
+        if not flt or flt in line.lower():
+            self.text.append(line)
+
+    def clear_logs(self):
+        self._all_lines.clear()
+        self.text.clear()
+
+    def _refresh_view(self):
+        flt = self.filter_edit.text().strip().lower()
+        if not flt:
+            self.text.setPlainText("\n".join(self._all_lines))
+        else:
+            self.text.setPlainText("\n".join(l for l in self._all_lines if flt in l.lower()))
+
+
 class FakeRemoteViewer(QMainWindow):
     """Single compact bezel-tight fakeRemote window: TightVNC + Full USB Keyboard + 2-Way Clipboard + Drag-Drop."""
 
     ios_clip_received = Signal(str)
     capcut_fs_changed = Signal()
     reconnect_ready = Signal(dict)
+    rrs_updated = Signal(str, str, str)
 
     def __init__(self):
         super().__init__()
@@ -1245,11 +1409,14 @@ class FakeRemoteViewer(QMainWindow):
         self.active_usb_device_id: int | None = None
         self.worker = None
         self.scan_worker = None
+        self._syslog_watcher: SyslogFakeWatcher | None = None
+        self._syslog_dialog: SyslogPopupDialog | None = None
 
         self._last_pushed_clip = ""
         self._last_ios_clip = ""
         self._suppress_pc_clip_event = False
         self._clip_poll_busy = False
+        self._rrs_poll_busy = False
         self._phone_aspect = 1170.0 / 2532.0
         self._top_chrome_h = 60
         self._temp_paste_files: set[str] = set()
@@ -1295,6 +1462,12 @@ class FakeRemoteViewer(QMainWindow):
         self._reconnect_timer = QTimer(self)
         self._reconnect_timer.timeout.connect(self._check_auto_reconnect)
         self._reconnect_timer.start(2500)
+
+        # Poll active FakeInfo RRS name from iPhone every 3s
+        self.rrs_updated.connect(self._apply_rrs_label)
+        self._rrs_timer = QTimer(self)
+        self._rrs_timer.timeout.connect(self._poll_active_rrs)
+        self._rrs_timer.start(3000)
 
         # Event-driven CapCut watcher (0% CPU when idle; 1s timer runs ONLY while a video is actively rendering)
         self.capcut_fs_changed.connect(self._on_capcut_fs_changed)
@@ -1545,13 +1718,6 @@ class FakeRemoteViewer(QMainWindow):
         self.scan_btn.clicked.connect(self.reload_connection)
         tb.addWidget(self.scan_btn)
 
-        self.send_btn = QToolButton()
-        self.send_btn.setText("📤")
-        self.send_btn.setFocusPolicy(Qt.NoFocus)
-        self.send_btn.setToolTip("Chọn Ảnh / Video / File gửi lên iPhone")
-        self.send_btn.clicked.connect(self.pick_and_upload)
-        tb.addWidget(self.send_btn)
-
         self.qr_btn = QToolButton()
         self.qr_btn.setIcon(_make_qr_icon())
         self.qr_btn.setIconSize(QSize(16, 16))
@@ -1572,13 +1738,28 @@ class FakeRemoteViewer(QMainWindow):
             cap_ico = Path(__file__).resolve().parent / "capcut.png"
         if cap_ico.is_file():
             self.capcut_btn.setIcon(QIcon(str(cap_ico)))
-            self.capcut_btn.setIconSize(QSize(16, 16))
+            self.capcut_btn.setIconSize(QSize(18, 18))
         else:
-            self.capcut_btn.setText("🎬")
+            self.capcut_btn.setIcon(_make_capcut_icon())
+            self.capcut_btn.setIconSize(QSize(18, 18))
         self.capcut_btn.setCheckable(True)
         self.capcut_btn.setFocusPolicy(Qt.NoFocus)
         self.capcut_btn.clicked.connect(self.toggle_capcut_auto_send)
         tb.addWidget(self.capcut_btn)
+
+        self.log_btn = QToolButton()
+        self.log_btn.setText("📋")
+        self.log_btn.setCheckable(True)
+        self.log_btn.setFocusPolicy(Qt.NoFocus)
+        self.log_btn.setToolTip(
+            "Theo dõi FakeInfo Syslog qua USB (app không phát hiện)\n"
+            "• Chuột trái: Bật / Tắt bắt log trực tiếp\n"
+            "• Chuột phải: Mở cửa sổ xem chi tiết log"
+        )
+        self.log_btn.clicked.connect(self.toggle_syslog_watcher)
+        self.log_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.log_btn.customContextMenuRequested.connect(self.open_syslog_dialog)
+        tb.addWidget(self.log_btn)
 
         self.setup_btn = QToolButton()
         self.setup_btn.setText("⚙")
@@ -1589,25 +1770,50 @@ class FakeRemoteViewer(QMainWindow):
 
         root.addWidget(self.tb_widget)
 
-        # --- Slim Status + Progress Strip (22px) ---
+        # --- Slim Split Status Strip (22px): Left = concise Log | Right = Active RRS ---
         self.st_widget = QWidget()
         self.st_widget.setFixedHeight(22)
         self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
         st = QHBoxLayout(self.st_widget)
         st.setContentsMargins(8, 2, 8, 2)
         st.setSpacing(6)
-        self.status_lbl = QLabel("Đang tìm iPhone (USB / Wi-Fi)...")
+        self.status_lbl = QLabel("Đang tìm iPhone...")
         self.status_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
         self.status_lbl.setMinimumWidth(0)
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         st.addWidget(self.status_lbl, 1)
 
+        st_div = QFrame()
+        st_div.setFrameShape(QFrame.VLine)
+        st_div.setFixedWidth(1)
+        st_div.setStyleSheet("background-color: #1e293b; border: none;")
+        st.addWidget(st_div)
+
+        self.rrs_lbl = QLabel("RRS: —")
+        self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+        self.rrs_lbl.setMinimumWidth(0)
+        self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.rrs_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.rrs_lbl.setToolTip("Tên RRS đang chạy trên iPhone")
+        st.addWidget(self.rrs_lbl, 1)
+
+        self.fake_badge = QPushButton("LOG: OFF")
+        self.fake_badge.setFocusPolicy(Qt.NoFocus)
+        self.fake_badge.setCursor(Qt.PointingHandCursor)
+        self.fake_badge.setFixedHeight(16)
+        self.fake_badge.setStyleSheet(
+            "QPushButton { background-color: #161f30; color: #64748b; border: 1px solid #1f2937; "
+            "border-radius: 4px; padding: 0px 6px; font-size: 10px; font-weight: 700; }"
+            "QPushButton:hover { border-color: #38bdf8; }"
+        )
+        self.fake_badge.setToolTip("Bấm để mở cửa sổ xem FakeInfo Syslog")
+        self.fake_badge.clicked.connect(self.open_syslog_dialog)
+        self.fake_badge.hide()
+        st.addWidget(self.fake_badge)
+
         self.progress = QProgressBar()
-        self.progress.setFixedSize(72, 14)
+        self.progress.setFixedSize(64, 14)
         self.progress.setValue(0)
-        sp_prog = QSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        sp_prog.setRetainSizeWhenHidden(True)
-        self.progress.setSizePolicy(sp_prog)
         self.progress.hide()
         st.addWidget(self.progress)
         root.addWidget(self.st_widget)
@@ -2100,19 +2306,67 @@ class FakeRemoteViewer(QMainWindow):
 
     def _on_vnc_connected(self, w: int, h: int):
         dev = self.current_device()
-        tag = "USB siêu tốc" if (dev and dev.get("mode") == "usb") else (dev.get("ip", "") if dev else "")
+        is_usb = bool(dev and dev.get("mode") == "usb")
+        tag = "USB siêu tốc" if is_usb else (dev.get("ip", "") if dev else "")
+        short_tag = "USB OK" if is_usb else f"Wi-Fi {tag}"
         self.setWindowTitle(f"fakeRemote ({tag})")
-        self.status_lbl.setText(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
+        self.status_lbl.setText(f"● {short_tag}")
+        self.status_lbl.setToolTip(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
         self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
         self.viewport.setFocus()
+        self._poll_active_rrs()
         if self._upload_queue and not (self.worker and self.worker.isRunning()):
             QTimer.singleShot(300, self._drain_upload_queue)
 
     def _on_vnc_disconnected(self, _reason: str):
         if self._closing:
             return
-        self.status_lbl.setText("Mất kết nối — đang chờ tự nối lại...")
+        self.status_lbl.setText("Mất kết nối — đang nối lại...")
+        self.status_lbl.setToolTip("Mất kết nối — đang chờ tự nối lại...")
         self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+        self._apply_rrs_label("RRS: —", "#64748b", "Chưa kết nối iPhone")
+
+    def _apply_rrs_label(self, text: str, color: str, tooltip: str):
+        if not hasattr(self, "rrs_lbl"):
+            return
+        self.rrs_lbl.setText(text)
+        self.rrs_lbl.setToolTip(tooltip)
+        self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
+
+    def _poll_active_rrs(self):
+        if self._closing or self._rrs_poll_busy:
+            return
+        host, port, _ = self.resolve_endpoint("media")
+        if not host or not port:
+            return
+        url = f"http://{host}:{port}/api/rrs"
+        self._rrs_poll_busy = True
+
+        def _worker():
+            try:
+                r = requests.get(url, timeout=1.5)
+                if r.status_code == 200:
+                    data = r.json()
+                    rrs_name = str(data.get("rrsName") or "").strip()
+                    rrs_id = str(data.get("rrsId") or "").strip()
+                    disp = str(data.get("display") or "").strip()
+                    if disp:
+                        tip = f"Đang chạy RRS: {rrs_name} ({rrs_id})" if (rrs_name and rrs_id) else f"Đang chạy RRS: {disp}"
+                        self.rrs_updated.emit(f"🟢 RRS: {disp}", "#34d399", tip)
+                    else:
+                        self.rrs_updated.emit("⚪ RRS: Máy mới", "#94a3b8", "Đang chạy máy mới (chưa restore RRS)")
+                elif r.status_code == 404:
+                    self.rrs_updated.emit(
+                        "⚪ RRS: Cần update iPhone",
+                        "#f59e0b",
+                        "Cài bản fakeRemote.tipa mới trên iPhone để tự động hiện tên RRS đang chạy",
+                    )
+            except Exception:
+                pass
+            finally:
+                self._rrs_poll_busy = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _connect_selected_device(self):
         host, vnc_p, is_usb = self.resolve_endpoint("vnc")
@@ -2304,17 +2558,17 @@ class FakeRemoteViewer(QMainWindow):
         prefix = f"[{self._current_upload_tag}] " if self._current_upload_tag else ""
         self._current_upload_tag = ""
         if fail == 0:
-            self.status_lbl.setText(f"{prefix}Đã gửi xong {ok} mục vào iPhone (Album: {self.upload_album or 'Gần đây'})")
-            self.status_lbl.setToolTip("")
+            self.status_lbl.setText(f"✓ {prefix}Đã gửi {ok} mục")
+            self.status_lbl.setToolTip(f"{prefix}Đã gửi xong {ok} mục vào iPhone (Album: {self.upload_album or 'Gần đây'})")
             self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
         else:
             err_vi = getattr(self.worker, "last_error_vi", "") if self.worker else ""
             if err_vi:
-                self.status_lbl.setText(f"{prefix}Lỗi ({fail}): {err_vi}")
+                self.status_lbl.setText(f"✕ {prefix}{err_vi}")
                 self.status_lbl.setToolTip(err_vi)
             else:
-                self.status_lbl.setText(f"{prefix}Hoàn tất: {ok} thành công, {fail} lỗi (xem ⚙ -> Nhật ký)")
-                self.status_lbl.setToolTip("")
+                self.status_lbl.setText(f"✕ {prefix}{ok} xong, {fail} lỗi")
+                self.status_lbl.setToolTip("Xem ⚙ → Nhật ký để biết chi tiết lỗi")
             self.status_lbl.setStyleSheet("color: #f85149; font-size: 11px; font-weight: 600;")
         if self._upload_queue:
             QTimer.singleShot(150, self._drain_upload_queue)
@@ -2329,6 +2583,57 @@ class FakeRemoteViewer(QMainWindow):
         self.worker.progress_signal.connect(self.progress.setValue)
         self.worker.done_signal.connect(lambda ok, info: (self.progress.hide(), self.add_log(info)))
         self.worker.start()
+
+    def toggle_syslog_watcher(self):
+        if self.log_btn.isChecked():
+            self._start_syslog_watcher()
+        else:
+            self._stop_syslog_watcher()
+
+    def _start_syslog_watcher(self):
+        self._stop_syslog_watcher(keep_checked=True)
+        dev = self.current_device() or self._locked_device
+        udid = dev.get("udid") if isinstance(dev, dict) else None
+        self._syslog_watcher = SyslogFakeWatcher(udid=udid, parent=self)
+        self._syslog_watcher.log_line.connect(self._on_syslog_line)
+        self._syslog_watcher.status_badge.connect(self._on_syslog_badge)
+        self._syslog_watcher.start()
+        self.fake_badge.show()
+        self._on_syslog_badge("LOG: INIT", "#38bdf8")
+
+    def _stop_syslog_watcher(self, keep_checked: bool = False):
+        if self._syslog_watcher is not None:
+            self._syslog_watcher.stop()
+            self._syslog_watcher.wait(1500)
+            self._syslog_watcher = None
+        if not keep_checked:
+            if hasattr(self, "log_btn"):
+                self.log_btn.setChecked(False)
+            if hasattr(self, "fake_badge"):
+                self.fake_badge.hide()
+
+    def _on_syslog_line(self, line: str):
+        self.logs.append(f"[SYSLOG] {line}")
+        if self._syslog_dialog is not None:
+            self._syslog_dialog.append_line(line)
+
+    def _on_syslog_badge(self, text: str, color: str):
+        self.fake_badge.setText(text)
+        self.fake_badge.setStyleSheet(
+            f"QPushButton {{ background-color: #161f30; color: {color}; border: 1px solid {color}; "
+            f"border-radius: 4px; padding: 0px 6px; font-size: 10px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: #1e293b; }}"
+        )
+
+    def open_syslog_dialog(self):
+        if self._syslog_dialog is None:
+            self._syslog_dialog = SyslogPopupDialog(self)
+            for l in self.logs[-200:]:
+                if l.startswith("[SYSLOG] "):
+                    self._syslog_dialog.append_line(l[9:])
+        self._syslog_dialog.show()
+        self._syslog_dialog.raise_()
+        self._syslog_dialog.activateWindow()
 
     def open_setup(self):
         self.viewport.release_modifiers()
@@ -2351,6 +2656,9 @@ class FakeRemoteViewer(QMainWindow):
         self.viewport.disconnect_vnc()
         if hasattr(self, "snip_overlay"):
             self.snip_overlay.close()
+        self._stop_syslog_watcher()
+        if self._syslog_dialog is not None:
+            self._syslog_dialog.close()
         self._clear_usb_forwarders()
         super().closeEvent(event)
 

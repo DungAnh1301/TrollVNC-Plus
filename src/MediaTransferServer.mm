@@ -240,6 +240,38 @@ static void handlePing(int fd) {
     });
 }
 
+static void handleGetRRS(int fd) {
+    NSString *plistPath = @"/private/var/mobile/Library/Preferences/com.ienthach.XoaInfoConfig.plist";
+    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    NSString *lastRRS = @"";
+    if ([cfg isKindOfClass:[NSDictionary class]]) {
+        id val = cfg[@"LastRestoreRRS"];
+        if ([val isKindOfClass:[NSString class]]) {
+            lastRRS = [val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+    }
+    NSString *noteName = @"";
+    if (lastRRS.length > 0) {
+        NSString *ghichuPath = [[@"/private/var/mobile/Media/XoaInfo" stringByAppendingPathComponent:lastRRS]
+            stringByAppendingPathComponent:@"GhiChu"];
+        NSString *ghichu = [NSString stringWithContentsOfFile:ghichuPath encoding:NSUTF8StringEncoding error:nil];
+        if (ghichu.length > 0) {
+            NSArray<NSString *> *lines = [ghichu componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+            if (lines.count > 0) {
+                noteName = [lines[0] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+        }
+    }
+    NSString *display = noteName.length > 0 ? noteName : (lastRRS.length > 0 ? lastRRS : @"");
+    sendJSONResponse(fd, 200, @"OK", @{
+        @"ok" : @YES,
+        @"hasConfig" : @(cfg != nil),
+        @"rrsId" : lastRRS,
+        @"rrsName" : noteName,
+        @"display" : display,
+    });
+}
+
 static void handleListAlbums(int fd) {
     NSMutableArray<NSString *> *albums = [NSMutableArray array];
     PHFetchResult<PHAssetCollection *> *res =
@@ -653,6 +685,8 @@ static void handleClientConnection(int cfd) {
             sendJSONResponse(cfd, 200, @"OK", @{@"ok" : @YES});
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/ping"]) {
             handlePing(cfd);
+        } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/rrs"]) {
+            handleGetRRS(cfd);
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/albums"]) {
             handleListAlbums(cfd);
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/files"]) {
