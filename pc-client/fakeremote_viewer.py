@@ -1511,6 +1511,11 @@ class FakeRemoteViewer(QMainWindow):
         self._rrs_timer.timeout.connect(self._poll_active_rrs)
         self._rrs_timer.start(3000)
 
+        # Live FPS & frame-size telemetry badge (1Hz, ~0% CPU)
+        self._fps_timer = QTimer(self)
+        self._fps_timer.timeout.connect(self._update_fps_badge)
+        self._fps_timer.start(1000)
+
         # Event-driven CapCut watcher (0% CPU when idle; 1s timer runs ONLY while a video is actively rendering)
         self.capcut_fs_changed.connect(self._on_capcut_fs_changed)
         self._capcut_timer = QTimer(self)
@@ -1866,6 +1871,11 @@ class FakeRemoteViewer(QMainWindow):
         left_lay.addWidget(self.progress, 1)
 
         st.addWidget(left_st, 1)
+
+        self.fps_lbl = QLabel("— FPS")
+        self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+        self.fps_lbl.setToolTip("Tốc độ khung hình thực tế (VNC chỉ gửi frame khi màn hình iPhone chuyển động)")
+        st.addWidget(self.fps_lbl)
 
         st_div = QFrame()
         st_div.setFrameShape(QFrame.VLine)
@@ -2544,9 +2554,40 @@ class FakeRemoteViewer(QMainWindow):
         if self._upload_queue and not (self.worker and self.worker.isRunning()):
             QTimer.singleShot(300, self._drain_upload_queue)
 
+    def _update_fps_badge(self):
+        if self._closing or not hasattr(self, "fps_lbl"):
+            return
+        if not self.viewport.is_connected():
+            self.fps_lbl.setText("— FPS")
+            self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+            return
+        frames, nbytes, dec_ms = self.viewport.consume_stats()
+        if frames <= 0:
+            self.fps_lbl.setText("0 FPS")
+            self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+            self.fps_lbl.setToolTip(
+                f"Màn hình iPhone đang đứng yên (0 FPS — tiết kiệm pin & CPU)\n"
+                f"Chế độ nén USB hiện tại: JPEG Q{self.usb_jpeg_quality}"
+            )
+            return
+        kb_per_frame = (nbytes / 1024.0) / frames
+        mb_per_sec = nbytes / (1024.0 * 1024.0)
+        avg_dec = dec_ms / frames
+        color = "#3fb950" if frames >= 30 else ("#38bdf8" if frames >= 12 else "#94a3b8")
+        self.fps_lbl.setText(f"{frames} FPS")
+        self.fps_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 700;")
+        self.fps_lbl.setToolTip(
+            f"Tốc độ khung hình: {frames} FPS\n"
+            f"Dung lượng TB: {kb_per_frame:.0f} KB/frame ({mb_per_sec:.2f} MB/s)\n"
+            f"Giải mã PC: {avg_dec:.1f} ms/frame | USB JPEG Q{self.usb_jpeg_quality}"
+        )
+
     def _on_vnc_disconnected(self, _reason: str):
         if self._closing:
             return
+        if hasattr(self, "fps_lbl"):
+            self.fps_lbl.setText("— FPS")
+            self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
         self.status_lbl.setText("Mất kết nối — đang nối lại...")
         self.status_lbl.setToolTip("Mất kết nối — đang chờ tự nối lại...")
         self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
@@ -2901,6 +2942,8 @@ class FakeRemoteViewer(QMainWindow):
         if hasattr(self, "_win_clip_timer"):
             self._win_clip_timer.stop()
         self._clip_pull_timer.stop()
+        if hasattr(self, "_fps_timer"):
+            self._fps_timer.stop()
         self._reconnect_timer.stop()
         self._capcut_timer.stop()
         self._capcut_watcher.stop_listening()

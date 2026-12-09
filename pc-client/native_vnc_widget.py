@@ -147,6 +147,22 @@ class NativeRFBClient:
         self._tx_thread: threading.Thread | None = None
         self._held_keys: set[int] = set()
         self._zstreams = [zlib.decompressobj() for _ in range(4)]
+        self._stat_lock = threading.Lock()
+        self._stat_frames = 0
+        self._stat_bytes = 0
+        self._stat_decode_ms = 0.0
+        self._cur_frame_bytes = 0
+
+    def consume_stats(self) -> tuple[int, int, float]:
+        """Return (frames, bytes_rx, total_decode_ms) since last call and reset counters."""
+        with self._stat_lock:
+            f = self._stat_frames
+            b = self._stat_bytes
+            d = self._stat_decode_ms
+            self._stat_frames = 0
+            self._stat_bytes = 0
+            self._stat_decode_ms = 0.0
+        return f, b, d
 
     @property
     def connected(self) -> bool:
@@ -394,12 +410,15 @@ class NativeRFBClient:
             while not self._stop.is_set():
                 mtype = _read_exact(rfile, 1)[0]
                 if mtype == 0:  # FramebufferUpdate
+                    t_frame0 = time.perf_counter()
+                    self._cur_frame_bytes = 4
                     _read_exact(rfile, 1)  # padding
                     nrects = struct.unpack(">H", _read_exact(rfile, 2))[0]
                     painter = QPainter(self._back_fb) if self._back_fb is not None else None
                     try:
                         for _ in range(nrects):
                             rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _read_exact(rfile, 12))
+                            self._cur_frame_bytes += 12
                             if enc == ENC_DESKTOP_SIZE:
                                 if rw > 0 and rh > 0:
                                     if painter is not None:
@@ -408,11 +427,13 @@ class NativeRFBClient:
                                     painter = QPainter(self._back_fb) if self._back_fb is not None else None
                             elif enc == ENC_RAW:
                                 raw = _read_exact(rfile, rw * rh * 4)
+                                self._cur_frame_bytes += len(raw)
                                 if painter is not None:
                                     patch = QImage(raw, rw, rh, rw * 4, QImage.Format_RGB32)
                                     painter.drawImage(rx, ry, patch)
                             elif enc == ENC_COPYRECT:
                                 sx, sy = struct.unpack(">HH", _read_exact(rfile, 4))
+                                self._cur_frame_bytes += 4
                                 if painter is not None and self._back_fb is not None:
                                     sub = self._back_fb.copy(sx, sy, rw, rh)
                                     painter.drawImage(rx, ry, sub)
@@ -430,6 +451,11 @@ class NativeRFBClient:
                         front_snap = self._back_fb.copy()
                         with self._fb_lock:
                             self._fb = front_snap
+                    dt_ms = (time.perf_counter() - t_frame0) * 1000.0
+                    with self._stat_lock:
+                        self._stat_frames += 1
+                        self._stat_bytes += self._cur_frame_bytes
+                        self._stat_decode_ms += dt_ms
                     self._on_frame()
 
                 elif mtype == 1:  # SetColorMapEntries
@@ -479,6 +505,7 @@ class NativeRFBClient:
         if sub == 0x09:  # JpegCompression
             jlen = _read_compact_len(stream)
             jdata = _read_exact(stream, jlen)
+            self._cur_frame_bytes += jlen
             if painter is not None:
                 img = QImage.fromData(jdata, "JPG")
                 if not img.isNull():
@@ -510,9 +537,11 @@ class NativeRFBClient:
 
         if uncomp_len < 12:
             raw = _read_exact(stream, uncomp_len)
+            self._cur_frame_bytes += len(raw)
         else:
             clen = _read_compact_len(stream)
             cdata = _read_exact(stream, clen)
+            self._cur_frame_bytes += clen
             raw = self._zstreams[stream_id].decompress(cdata)
 
         if painter is None:
@@ -604,6 +633,9 @@ class NativeVNCViewport(QWidget):
 
     def is_connected(self) -> bool:
         return self._client.connected
+
+    def consume_stats(self) -> tuple[int, int, float]:
+        return self._client.consume_stats()
 
     def release_modifiers(self):
         self._client.release_modifiers()
