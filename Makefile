@@ -1,4 +1,4 @@
-export PACKAGE_VERSION := 1.6.4
+export PACKAGE_VERSION := 2.0.0
 export THEOS_PACKAGE_SCHEME
 
 ifeq ($(THEOS_DEVICE_SIMULATOR),1)
@@ -29,6 +29,7 @@ trollvncserver_FILES += src/ScreenCapturer.mm
 trollvncserver_FILES += src/STHIDEventGenerator.mm
 trollvncserver_FILES += src/OhMyJetsam.mm
 trollvncserver_FILES += src/MediaTransferServer.mm
+trollvncserver_FILES += src/FastStreamServer.mm
 
 trollvncserver_CFLAGS += -fobjc-arc
 trollvncserver_CFLAGS += -Wno-unknown-warning-option
@@ -84,6 +85,7 @@ trollvncserver_FRAMEWORKS += QuartzCore
 trollvncserver_FRAMEWORKS += Photos
 trollvncserver_FRAMEWORKS += UIKit
 trollvncserver_FRAMEWORKS += UserNotifications
+trollvncserver_FRAMEWORKS += VideoToolbox
 
 trollvncserver_PRIVATE_FRAMEWORKS += FrontBoardServices
 

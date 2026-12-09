@@ -53,6 +53,7 @@
 #import "STHIDEventGenerator.h"
 #import "ScreenCapturer.h"
 #import "MediaTransferServer.h"
+#import "FastStreamServer.h"
 
 #define LocalizedString(key, comment, bundle, table)                                                                   \
     (NSLocalizedStringFromTableInBundle((key), (table), (bundle), (comment)) ?: (key))
@@ -1645,6 +1646,15 @@ static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
         return;
     }
 
+    int fastRotQ = (gOrientationSyncEnabled ? gRotationQuad.load(std::memory_order_relaxed) : 0) & 3;
+    if (tvFastStreamHasVideoClients()) {
+        tvFastStreamEncodePixelBuffer(pb, fastRotQ);
+    }
+    if (gClientCount <= 0) {
+        // Only H.264 clients connected -> skip CPU vImage copy & libvncserver JPEG work completely!
+        return;
+    }
+
 #if DEBUG
     CFAbsoluteTime __tv_tLock0 = CFAbsoluteTimeGetCurrent();
 #endif
@@ -2348,6 +2358,136 @@ static void ptrAddEvent(int buttonMask, int x, int y, rfbClientPtr cl) {
 
     if (st)
         st->lastButtonMask = buttonMask;
+}
+
+static CGPoint fastPointToDevicePoint(int vx, int vy, int fbW, int fbH) {
+    int rotQ = (gOrientationSyncEnabled ? gRotationQuad.load(std::memory_order_relaxed) : 0) & 3;
+#if !TARGET_IPHONE_SIMULATOR
+    int effRotQ = (rotQ + gOrientationFixQuad) & 3;
+#else
+    int effRotQ = rotQ;
+#endif
+    int rotW = (effRotQ % 2 == 0) ? gSrcWidth : gSrcHeight;
+    int rotH = (effRotQ % 2 == 0) ? gSrcHeight : gSrcWidth;
+    double sx = (fbW > 0) ? ((double)rotW / (double)fbW) : 1.0;
+    double sy = (fbH > 0) ? ((double)rotH / (double)fbH) : 1.0;
+    double stX = sx * (double)vx;
+    double stY = sy * (double)vy;
+    if (stX < 0) stX = 0;
+    if (stY < 0) stY = 0;
+    if (stX > (double)(rotW - 1)) stX = (double)(rotW - 1);
+    if (stY > (double)(rotH - 1)) stY = (double)(rotH - 1);
+
+    double dx = 0.0, dy = 0.0;
+    switch (effRotQ) {
+    case 0:
+        dx = stX;
+        dy = stY;
+        break;
+    case 1:
+        dx = stY;
+        dy = (double)(gSrcHeight - 1) - stX;
+        break;
+    case 2:
+        dx = (double)(gSrcWidth - 1) - stX;
+        dy = (double)(gSrcHeight - 1) - stY;
+        break;
+    case 3:
+        dx = (double)(gSrcWidth - 1) - stY;
+        dy = stX;
+        break;
+    }
+    if (dx < 0) dx = 0;
+    if (dy < 0) dy = 0;
+    if (dx > (double)(gSrcWidth - 1)) dx = (double)(gSrcWidth - 1);
+    if (dy > (double)(gSrcHeight - 1)) dy = (double)(gSrcHeight - 1);
+    return CGPointMake((CGFloat)dx, (CGFloat)dy);
+}
+
+static void tvFastInputPointer(int buttonMask, int lastMask, int x, int y, int fbW, int fbH) {
+    if (gViewOnly)
+        return;
+    STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
+    CGPoint pt = fastPointToDevicePoint(x, y, fbW, fbH);
+
+    bool leftNow = (buttonMask & 1) != 0;
+    bool leftPrev = (lastMask & 1) != 0;
+    if (leftNow && !leftPrev) {
+        [gen touchDownAtPoints:&pt touchCount:1];
+    } else if (!leftNow && leftPrev) {
+        [gen liftUpAtPoints:&pt touchCount:1];
+    } else if (leftNow) {
+        CGPoint p = pt;
+        [gen _updateTouchPoints:&p count:1];
+    }
+
+    bool midNow = (buttonMask & 2) != 0;
+    bool midPrev = (lastMask & 2) != 0;
+    if (midNow && !midPrev) {
+        [gen powerDown];
+    } else if (!midNow && midPrev) {
+        [gen powerUp];
+    }
+
+    bool rightNow = (buttonMask & 4) != 0;
+    bool rightPrev = (lastMask & 4) != 0;
+    if (rightNow && !rightPrev) {
+        [gen menuDown];
+    } else if (!rightNow && rightPrev) {
+        [gen menuUp];
+    }
+
+    bool wheelUpNow = (buttonMask & 8) != 0;
+    bool wheelDnNow = (buttonMask & 16) != 0;
+    bool wheelUpPrev = (lastMask & 8) != 0;
+    bool wheelDnPrev = (lastMask & 16) != 0;
+    if (gWheelStepPx > 0 && ((wheelUpNow && !wheelUpPrev) || (wheelDnNow && !wheelDnPrev))) {
+        double delta = (wheelDnNow && !wheelDnPrev) ? +gWheelStepPx : -gWheelStepPx;
+        if (gWheelNaturalDir)
+            delta = -delta;
+        int rotQ = (gOrientationSyncEnabled ? gRotationQuad.load(std::memory_order_relaxed) : 0) & 3;
+        double dist = fabs(delta) * 2.2;
+        if (dist > gWheelMaxStepPx * 1.5)
+            dist = gWheelMaxStepPx * 1.5;
+        double sgn = (delta >= 0) ? 1.0 : -1.0;
+        CGFloat ddx = 0, ddy = 0;
+        switch (rotQ) {
+        case 0: ddy = (CGFloat)(sgn * dist); break;
+        case 1: ddx = (CGFloat)(-sgn * dist); break;
+        case 2: ddy = (CGFloat)(-sgn * dist); break;
+        case 3: ddx = (CGFloat)(sgn * dist); break;
+        }
+        CGPoint endPt = CGPointMake(pt.x + ddx, pt.y + ddy);
+        if (endPt.x < 1) endPt.x = 1;
+        if (endPt.y < 1) endPt.y = 1;
+        if (endPt.x > gSrcWidth - 2) endPt.x = gSrcWidth - 2;
+        if (endPt.y > gSrcHeight - 2) endPt.y = gSrcHeight - 2;
+        static dispatch_queue_t gFastWheelQ = nil;
+        static dispatch_once_t onceTok;
+        dispatch_once(&onceTok, ^{
+            gFastWheelQ = dispatch_queue_create("com.fakeremote.fastwheel", DISPATCH_QUEUE_SERIAL);
+        });
+        dispatch_async(gFastWheelQ, ^{
+            [gen dragFromPoint:pt toPoint:endPt duration:0.06];
+        });
+    }
+}
+
+static void tvSyncCaptureForAllClients(void) {
+    BOOL needCapture = (gClientCount > 0) || tvFastStreamHasVideoClients();
+    if (needCapture && !gIsCaptureStarted && gFrameHandler) {
+        gIsCaptureStarted = YES;
+        [[ScreenCapturer sharedCapturer] startCaptureWithFrameHandler:gFrameHandler];
+        if (gKeepAliveSec > 0.0) {
+            [[STHIDEventGenerator sharedGenerator] setKeepAliveInterval:gKeepAliveSec];
+        }
+        TVLog(@"Screen capture started (vnc=%d, h264=%d).", gClientCount, tvFastStreamHasVideoClients() ? 1 : 0);
+    } else if (!needCapture && gIsCaptureStarted) {
+        [[ScreenCapturer sharedCapturer] endCapture];
+        gIsCaptureStarted = NO;
+        [[STHIDEventGenerator sharedGenerator] setKeepAliveInterval:0];
+        TVLog(@"All VNC & H.264 clients disconnected; screen capture stopped.");
+    }
 }
 
 #pragma mark - Bonjour (mDNS) Advertisement
@@ -3123,7 +3263,7 @@ static void clientGoneHook(rfbClientPtr cl) {
     NSString *host = (cl && cl->host) ? [NSString stringWithUTF8String:cl->host] : @"";
     TVLog(@"Client %@ disconnected, active clients=%d", host, gClientCount);
 
-    if (gIsCaptureStarted && gClientCount == 0) {
+    if (gIsCaptureStarted && gClientCount == 0 && !tvFastStreamHasVideoClients()) {
         [[ScreenCapturer sharedCapturer] endCapture];
         gIsCaptureStarted = NO;
         TVLog(@"No clients remaining; screen capture stopped.");
@@ -3144,7 +3284,7 @@ static void clientGoneHook(rfbClientPtr cl) {
 #endif
 
     // KeepAlive: disable when no clients remain
-    if (gClientCount == 0) {
+    if (gClientCount == 0 && !tvFastStreamHasVideoClients()) {
         [[STHIDEventGenerator sharedGenerator] setKeepAliveInterval:0];
         TVLog(@"No clients remaining; KeepAlive stopped.");
     }
@@ -4043,6 +4183,7 @@ static void cleanupAndExit(int code) {
     tvStopControlSocket();
 
     // Stop MediaTransfer HTTP server
+    tvStopFastStreamServers();
     tvStopMediaTransferServer();
 
     // Stop event thread if running
@@ -4218,6 +4359,22 @@ int main(int argc, const char *argv[]) {
         tvStartControlSocketIfNeeded();
 
         tvStartMediaTransferServer(gBindHost, 5910, gPort);
+        tvStartFastStreamServers(
+            gBindHost,
+            5911,
+            5912,
+            ^(int mask, int lastMask, int x, int y, int fbW, int fbH) {
+                tvFastInputPointer(mask, lastMask, x, y, fbW, fbH);
+            },
+            ^(BOOL down, uint32_t keysym) {
+                kbdAddEvent(down ? TRUE : FALSE, (rfbKeySym)keysym, NULL);
+            },
+            ^{
+                tvSyncCaptureForAllClients();
+            },
+            ^{
+                [[ScreenCapturer sharedCapturer] forceNextFrameUpdate];
+            });
     }
 
     CFRunLoopRun();

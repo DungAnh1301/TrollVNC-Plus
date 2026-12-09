@@ -284,6 +284,9 @@ static void handlePing(int fd) {
         @"deviceName" : devName,
         @"model" : hwModel,
         @"iosVersion" : iosVer,
+        @"h264" : @YES,
+        @"inputPort" : @(5911),
+        @"streamPort" : @(5912),
     });
 }
 
