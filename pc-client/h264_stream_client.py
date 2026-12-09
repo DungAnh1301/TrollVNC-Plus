@@ -274,9 +274,10 @@ class H264StreamClient:
                 packet = av.Packet(payload)
                 frames = codec.decode(packet)
                 for vf in frames:
-                    arr = vf.to_ndarray(format="bgra")
-                    h, w = arr.shape[0], arr.shape[1]
-                    img = QImage(arr.data, w, h, w * 4, QImage.Format_RGB32).copy()
+                    bgra = vf.reformat(format="bgra")
+                    plane = bgra.planes[0]
+                    w, h = bgra.width, bgra.height
+                    img = QImage(bytes(plane), w, h, plane.line_size, QImage.Format_RGB32).copy()
                     if rot_q != 0:
                         img = img.transformed(QTransform().rotate(rot_q * 90))
                     dw, dh = img.width(), img.height()
