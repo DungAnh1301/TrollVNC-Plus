@@ -1013,6 +1013,18 @@ class SetupDialog(QDialog):
         self.ffmpeg_chk.setChecked(parent.auto_convert_video)
         cfg.addWidget(self.ffmpeg_chk)
 
+        r_q = QHBoxLayout()
+        r_q.addWidget(QLabel("Chất lượng màn hình USB:"))
+        self.quality_combo = QComboBox()
+        self.quality_combo.addItem("Mượt & mát máy (JPEG 6 — nhẹ nhất cho iPhone)", 6)
+        self.quality_combo.addItem("Cân bằng (JPEG 7 — khuyên dùng, nét & mát máy)", 7)
+        self.quality_combo.addItem("Siêu nét (JPEG 8 — nét tối đa, iPhone ấm hơn)", 8)
+        q_idx = self.quality_combo.findData(parent.usb_jpeg_quality)
+        if q_idx >= 0:
+            self.quality_combo.setCurrentIndex(q_idx)
+        r_q.addWidget(self.quality_combo, 1)
+        cfg.addLayout(r_q)
+
         # --- CapCut Auto-Send Section ---
         sep = QFrame()
         sep.setFrameShape(QFrame.HLine)
@@ -1177,9 +1189,11 @@ class SetupDialog(QDialog):
             self.capcut_scan_lbl.hide()
 
     def _save_settings(self):
+        old_quality = self.viewer.usb_jpeg_quality
         self.viewer.upload_target = self.target_combo.currentData()
         self.viewer.upload_album = self.album_combo.currentText().strip()
         self.viewer.auto_convert_video = self.ffmpeg_chk.isChecked()
+        self.viewer.usb_jpeg_quality = int(self.quality_combo.currentData() or 7)
         self.viewer.vnc_port = int(self.vnc_port_edit.text().strip() or "5901")
         self.viewer.media_port = int(self.media_port_edit.text().strip() or "5910")
         self.viewer.capcut_watch_dir = self.capcut_dir_edit.text().strip() or _default_capcut_dir()
@@ -1192,8 +1206,11 @@ class SetupDialog(QDialog):
         self.viewer._save_config()
         self.viewer.add_log(
             f"[Setup] Đích={self.viewer.upload_target} | Album='{self.viewer.upload_album}' | "
+            f"JPEG=Q{self.viewer.usb_jpeg_quality} | "
             f"CapCut={'BẬT' if self.viewer.capcut_auto_send else 'TẮT'} ({self.viewer.capcut_watch_dir})"
         )
+        if self.viewer.usb_jpeg_quality != old_quality and self.viewer.viewport.is_connected():
+            QTimer.singleShot(50, self.viewer.reload_connection)
         self.accept()
 
     def _load_photos(self):
@@ -1406,6 +1423,7 @@ class FakeRemoteViewer(QMainWindow):
 
         self.vnc_port = 5901
         self.media_port = 5910
+        self.usb_jpeg_quality = 7
         self.upload_target = "auto"
         self.upload_album = "PC Transfers"
         self.auto_convert_video = find_ffmpeg() is not None
@@ -1516,6 +1534,9 @@ class FakeRemoteViewer(QMainWindow):
             self.auto_convert_video = bool(data.get("auto_convert_video", self.auto_convert_video))
             self.vnc_port = int(data.get("vnc_port", self.vnc_port))
             self.media_port = int(data.get("media_port", self.media_port))
+            uq = int(data.get("usb_jpeg_quality", self.usb_jpeg_quality) or 7)
+            if uq in (6, 7, 8):
+                self.usb_jpeg_quality = uq
             self.capcut_auto_send = bool(data.get("capcut_auto_send", False))
             watch_dir = data.get("capcut_watch_dir", "")
             if watch_dir and os.path.isdir(watch_dir):
@@ -1546,6 +1567,7 @@ class FakeRemoteViewer(QMainWindow):
             "auto_convert_video": self.auto_convert_video,
             "vnc_port": self.vnc_port,
             "media_port": self.media_port,
+            "usb_jpeg_quality": self.usb_jpeg_quality,
             "capcut_auto_send": self.capcut_auto_send,
             "capcut_watch_dir": self.capcut_watch_dir,
             "capcut_include_subfolders": self.capcut_include_subfolders,
@@ -2318,7 +2340,8 @@ class FakeRemoteViewer(QMainWindow):
         if self.active_usb_device_id == device_id and "media" in self.usb_forwarders:
             return
         self._clear_usb_forwarders()
-        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=False, udid=udid)
+        # VNC (5901) now connects directly to usbmuxd inside NativeRFBClient (zero loopback hop);
+        # only HTTP Media/Clipboard/RRS (5910) uses USBPortForwarder.
         self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port, udid=udid)
         self.active_usb_device_id = device_id
 
@@ -2336,7 +2359,9 @@ class FakeRemoteViewer(QMainWindow):
             return ("", 0, False)
         if dev["mode"] == "usb" and dev.get("device_id") is not None:
             self._ensure_usb_forwarders(dev["device_id"], dev.get("udid"))
-            return ("127.0.0.1", self.usb_forwarders[kind].local_port, True)
+            if kind == "vnc":
+                return ("127.0.0.1", self.vnc_port, True)
+            return ("127.0.0.1", self.usb_forwarders["media"].local_port, True)
         port = self.vnc_port if kind == "vnc" else self.media_port
         return (dev["ip"], port, False)
 
@@ -2575,8 +2600,9 @@ class FakeRemoteViewer(QMainWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _connect_selected_device(self):
+        dev = self.current_device()
         host, vnc_p, is_usb = self.resolve_endpoint("vnc")
-        if not host:
+        if not host or not dev:
             return
         media_url = f"{self.media_base_url()}/api/albums"
 
@@ -2593,7 +2619,17 @@ class FakeRemoteViewer(QMainWindow):
         self.setWindowTitle(f"fakeRemote ({tag})")
         self.status_lbl.setText(f"Đang kết nối ({tag})...")
         self.status_lbl.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 600;")
-        self.viewport.connect_to(host, vnc_p, is_usb=is_usb)
+        if is_usb:
+            self.viewport.connect_to(
+                host,
+                self.vnc_port,
+                is_usb=True,
+                usb_device_id=dev.get("device_id"),
+                usb_udid=dev.get("udid"),
+                jpeg_quality=self.usb_jpeg_quality,
+            )
+        else:
+            self.viewport.connect_to(host, vnc_p, is_usb=False, jpeg_quality=6)
 
     def _update_capcut_btn(self):
         if not hasattr(self, "capcut_btn"):
