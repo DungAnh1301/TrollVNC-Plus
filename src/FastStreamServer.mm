@@ -43,7 +43,10 @@ static int gVTEncWidth = 0;
 static int gVTEncHeight = 0;
 static std::atomic<int> gVTBitrateKbps(12000); // 3000=SD, 6000=HD, 12000=Full HD, 20000=Ultra HD
 static int gVTSessionKbps = 0;
+static CFAbsoluteTime gVTSessionStartTime = 0;
+static int64_t gVTLastPtsMs = -1;
 static std::atomic<uint64_t> gSettleGen(0);
+static std::atomic<bool> gIsSettleCapture(false);
 
 static void configureClientSocket(int fd, int sndBufBytes, int timeoutSec) {
     int yes = 1;
@@ -247,14 +250,24 @@ static void destroyVTSession(void) {
     gVTEncHeight = 0;
 }
 
-static float qualityForPresetKbps(int kbps) {
+static int avgBitrateBpsForPresetKbps(int kbps) {
     if (kbps <= 3500)
-        return 0.55f; // SD
+        return 4000000;  // SD: 4 Mbps
     if (kbps <= 7500)
-        return 0.75f; // HD
+        return 8000000;  // HD: 8 Mbps
     if (kbps <= 15000)
-        return 0.90f; // Full HD (crisp text)
-    return 0.97f;     // Ultra HD (near-lossless)
+        return 16000000; // Full HD: 16 Mbps
+    return 25000000;     // Ultra HD: 25 Mbps
+}
+
+static int maxQPForPresetKbps(int kbps) {
+    if (kbps <= 3500)
+        return 32; // SD
+    if (kbps <= 7500)
+        return 26; // HD
+    if (kbps <= 15000)
+        return 20; // Full HD (crisp text)
+    return 14;     // Ultra HD (near-lossless)
 }
 
 static BOOL ensureVTSession(int width, int height) {
@@ -289,20 +302,24 @@ static BOOL ensureVTSession(int width, int height) {
     VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
 
-    // Use true Constant-Quality mode (WITHOUT AverageBitRate which starves static frames to 5KB/QP42 on iOS!)
-    // paired with DataRateLimits ceiling so frame 1 and static UI text are immediately razor-sharp.
-    float quality = qualityForPresetKbps(targetKbps);
-    CFNumberRef qRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &quality);
-    if (qRef) {
-        VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_Quality, qRef);
-        CFRelease(qRef);
+    // Hardware H.264 on iOS ignores kVTCompressionPropertyKey_Quality in RealTime mode,
+    // and strict 1s DataRateLimits starves keyframes down to QP 51.
+    // Use explicit AverageBitRate + hardware MaxAllowedFrameQP ceiling (iOS 15+) instead.
+    int avgBps = avgBitrateBpsForPresetKbps(targetKbps);
+    OSStatus brSt = noErr;
+    CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avgBps);
+    if (brRef) {
+        brSt = VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
+        CFRelease(brRef);
     }
 
-    int maxBytesPerSec = (targetKbps * 1000) / 8;
-    if (maxBytesPerSec < 250000)
-        maxBytesPerSec = 250000;
-    NSArray *limits = @[ @(maxBytesPerSec), @(1.0) ];
-    VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+    int maxQP = maxQPForPresetKbps(targetKbps);
+    OSStatus qpSt = noErr;
+    CFNumberRef qpRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxQP);
+    if (qpRef) {
+        qpSt = VTSessionSetProperty(gVTSession, CFSTR("MaxAllowedFrameQP"), qpRef);
+        CFRelease(qpRef);
+    }
 
     int maxKeyInterval = 120;
     CFNumberRef kiRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxKeyInterval);
@@ -311,7 +328,14 @@ static BOOL ensureVTSession(int width, int height) {
         CFRelease(kiRef);
     }
 
-    int expectedFps = 60;
+    double maxKeyDur = 4.0;
+    CFNumberRef kdRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &maxKeyDur);
+    if (kdRef) {
+        VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kdRef);
+        CFRelease(kdRef);
+    }
+
+    int expectedFps = 30;
     CFNumberRef fpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &expectedFps);
     if (fpsRef) {
         VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
@@ -322,8 +346,11 @@ static BOOL ensureVTSession(int width, int height) {
     gVTEncWidth = encW;
     gVTEncHeight = encH;
     gVTSessionKbps = targetKbps;
+    gVTSessionStartTime = CFAbsoluteTimeGetCurrent();
+    gVTLastPtsMs = -1;
     gForceKeyframe.store(true, std::memory_order_relaxed);
-    TVLog(@"FastStream: H.264 High Profile ready (%dx%d Q=%.2f cap=%dkbps)", encW, encH, quality, targetKbps);
+    TVLog(@"FastStream: H.264 High ready (%dx%d avg=%dMbps[st=%d] maxQP=%d[st=%d])",
+          encW, encH, avgBps / 1000000, (int)brSt, maxQP, (int)qpSt);
     return YES;
 }
 
@@ -348,13 +375,18 @@ void tvFastStreamEncodePixelBuffer(CVPixelBufferRef pixelBuffer, int rotQ) {
     int h = (int)CVPixelBufferGetHeight(pixelBuffer);
     CVPixelBufferRetain(pixelBuffer);
 
+    BOOL fromSettle = gIsSettleCapture.exchange(false, std::memory_order_relaxed);
     uint64_t myGen = gSettleGen.fetch_add(1, std::memory_order_relaxed) + 1;
 
     dispatch_async(gEncodeQueue, ^{
         @autoreleasepool {
             if (gVideoClientCount.load(std::memory_order_relaxed) > 0 && ensureVTSession(w, h)) {
-                // Real wall-clock PTS (ms) so VideoToolbox rate controller never misjudges sparse screen frames
-                CMTime pts = CMTimeMakeWithSeconds(CFAbsoluteTimeGetCurrent(), 1000);
+                // Monotonic relative PTS (ms from session start) so VideoToolbox rate control stays accurate
+                int64_t ptsMs = (int64_t)((CFAbsoluteTimeGetCurrent() - gVTSessionStartTime) * 1000.0);
+                if (ptsMs <= gVTLastPtsMs)
+                    ptsMs = gVTLastPtsMs + 1;
+                gVTLastPtsMs = ptsMs;
+                CMTime pts = CMTimeMake(ptsMs, 1000);
                 CFDictionaryRef frameProps = NULL;
                 if (gForceKeyframe.exchange(false, std::memory_order_relaxed)) {
                     const void *keys[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -377,14 +409,17 @@ void tvFastStreamEncodePixelBuffer(CVPixelBufferRef pixelBuffer, int rotQ) {
         }
     });
 
-    // Debounced 180ms settle refinement: once screen stops moving, send 1 crisp IDR keyframe to clear any transition ghosting
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (gSettleGen.load(std::memory_order_relaxed) == myGen && gVideoClientCount.load(std::memory_order_relaxed) > 0) {
-            gForceKeyframe.store(true, std::memory_order_relaxed);
-            if (gForceFrameCb)
-                gForceFrameCb();
-        }
-    });
+    // One-shot 250ms settle refinement: only armed by real screen updates (never re-armed by itself -> drops cleanly to 0 FPS when idle)
+    if (!fromSettle) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (gSettleGen.load(std::memory_order_relaxed) == myGen && gVideoClientCount.load(std::memory_order_relaxed) > 0) {
+                gIsSettleCapture.store(true, std::memory_order_relaxed);
+                gForceKeyframe.store(true, std::memory_order_relaxed);
+                if (gForceFrameCb)
+                    gForceFrameCb();
+            }
+        });
+    }
 }
 
 void tvFastStreamRequestKeyframe(void) {
