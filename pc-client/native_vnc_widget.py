@@ -9,17 +9,14 @@ from PySide6.QtCore import Qt, QRect, QPoint, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter, QColor, qRgb
 from PySide6.QtWidgets import QWidget
 
-from trollvnc_plus import usbmux_connect_device, usbmux_list_usb_devices
-
 # RFB Encodings
 ENC_RAW = 0
 ENC_COPYRECT = 1
 ENC_TIGHT = 7
 ENC_COMPRESS_LEVEL_1 = -255  # -256 + 1 (fastest zlib for USB)
 ENC_COMPRESS_LEVEL_4 = -252  # -256 + 4 (balanced for Wi-Fi)
-ENC_JPEG_QUALITY_8 = -24     # -32 + 8 (sharp JPEG)
-ENC_JPEG_QUALITY_7 = -25     # -32 + 7 (balanced crisp + cooler iPhone)
-ENC_JPEG_QUALITY_6 = -26     # -32 + 6 (smooth & lightest for iPhone/Wi-Fi)
+ENC_JPEG_QUALITY_8 = -24     # -32 + 8 (sharp JPEG for USB)
+ENC_JPEG_QUALITY_6 = -26     # -32 + 6 (lighter JPEG for Wi-Fi)
 ENC_DESKTOP_SIZE = -223
 
 # Qt Key -> X11 Keysym mapping (full PC keyboard -> iOS HID via TrollVNC)
@@ -69,34 +66,26 @@ def qt_event_to_keysym(event) -> int | None:
     return None
 
 
-def _read_exact(stream, n: int) -> bytes:
-    """Read exactly n bytes from a 256KB-buffered socket reader (1-2 syscalls/frame instead of ~85)."""
-    if n <= 0:
-        return b""
-    data = stream.read(n)
-    if data is None or len(data) == 0:
-        raise ConnectionError("RFB socket closed")
-    if len(data) == n:
-        return data
-    chunks = [data]
-    got = len(data)
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
     while got < n:
-        part = stream.read(n - got)
-        if not part:
+        r = sock.recv_into(view[got:])
+        if r <= 0:
             raise ConnectionError("RFB socket closed")
-        chunks.append(part)
-        got += len(part)
-    return b"".join(chunks)
+        got += r
+    return bytes(buf)
 
 
-def _read_compact_len(stream) -> int:
-    b0 = _read_exact(stream, 1)[0]
+def _read_compact_len(sock: socket.socket) -> int:
+    b0 = _recv_exact(sock, 1)[0]
     length = b0 & 0x7F
     if b0 & 0x80:
-        b1 = _read_exact(stream, 1)[0]
+        b1 = _recv_exact(sock, 1)[0]
         length |= (b1 & 0x7F) << 7
         if b1 & 0x80:
-            b2 = _read_exact(stream, 1)[0]
+            b2 = _recv_exact(sock, 1)[0]
             length |= b2 << 14
     return length
 
@@ -138,8 +127,7 @@ class NativeRFBClient:
         self._stop = threading.Event()
         self._send_q: queue.Queue = queue.Queue()
         self._fb_lock = threading.Lock()
-        self._fb: QImage | None = None       # Front buffer (immutable snapshot swapped 1x/frame for zero UI lock wait)
-        self._back_fb: QImage | None = None  # Back buffer (owned exclusively by RX thread, painted lock-free)
+        self._fb: QImage | None = None
         self._fb_w = 0
         self._fb_h = 0
         self._sock: socket.socket | None = None
@@ -147,24 +135,15 @@ class NativeRFBClient:
         self._tx_thread: threading.Thread | None = None
         self._held_keys: set[int] = set()
         self._zstreams = [zlib.decompressobj() for _ in range(4)]
-        self._max_fps: int = 0  # 0 = unlimited; >0 = pace FramebufferUpdateRequest to reduce iPhone CPU/heat
-        self._last_input_ts: float = 0.0
-        self._stat_lock = threading.Lock()
         self._stat_frames = 0
-        self._stat_bytes = 0
-        self._stat_decode_ms = 0.0
-        self._cur_frame_bytes = 0
 
     def consume_stats(self) -> tuple[int, int, float]:
-        """Return (frames, bytes_rx, total_decode_ms) since last call and reset counters."""
-        with self._stat_lock:
-            f = self._stat_frames
-            b = self._stat_bytes
-            d = self._stat_decode_ms
-            self._stat_frames = 0
-            self._stat_bytes = 0
-            self._stat_decode_ms = 0.0
-        return f, b, d
+        f = self._stat_frames
+        self._stat_frames = 0
+        return f, 0, 0.0
+
+    def set_max_fps(self, _max_fps: int):
+        pass
 
     @property
     def connected(self) -> bool:
@@ -179,7 +158,7 @@ class NativeRFBClient:
             return self._fb.copy() if self._fb is not None else None
 
     def draw_into(self, painter: QPainter, target_rect: QRect) -> bool:
-        """Render pre-allocated front buffer (zero per-frame heap allocation; ~0.2ms lock)."""
+        """Zero-copy render of current framebuffer directly into QPainter (avoids 4MB copy every frame)."""
         with self._fb_lock:
             if self._fb is None or self._fb.isNull():
                 return False
@@ -187,28 +166,13 @@ class NativeRFBClient:
             painter.drawImage(target_rect, self._fb)
             return True
 
-    def set_max_fps(self, max_fps: int):
-        self._max_fps = max(0, int(max_fps or 0))
-
-    def start(
-        self,
-        host: str,
-        port: int,
-        is_usb: bool = True,
-        usb_device_id: int | None = None,
-        usb_udid: str | None = None,
-        jpeg_quality: int | None = None,
-        max_fps: int = 0,
-    ):
+    def start(self, host: str, port: int, is_usb: bool = True):
         self.stop()
         self._stop.clear()
-        self._max_fps = max(0, int(max_fps or 0))
         self._send_q = queue.Queue()
         self._held_keys.clear()
         self._rx_thread = threading.Thread(
-            target=self._run,
-            args=(host, port, is_usb, usb_device_id, usb_udid, jpeg_quality),
-            daemon=True,
+            target=self._run, args=(host, port, is_usb), daemon=True
         )
         self._rx_thread.start()
 
@@ -230,7 +194,6 @@ class NativeRFBClient:
     def send_pointer(self, button_mask: int, x: int, y: int):
         if self._stop.is_set() or self._fb_w <= 0 or self._fb_h <= 0:
             return
-        self._last_input_ts = time.perf_counter()
         x = max(0, min(x, self._fb_w - 1))
         y = max(0, min(y, self._fb_h - 1))
         self._send_q.put(struct.pack(">BBHH", 5, button_mask & 0xFF, x, y))
@@ -238,7 +201,6 @@ class NativeRFBClient:
     def send_key(self, keysym: int, down: bool):
         if self._stop.is_set():
             return
-        self._last_input_ts = time.perf_counter()
         if down:
             self._held_keys.add(keysym)
         else:
@@ -264,79 +226,30 @@ class NativeRFBClient:
                 pkt = self._send_q.get()
                 if pkt is None:
                     break
-                # Coalesce consecutive pointer moves with the SAME button mask (keep latest x,y; preserve clicks/wheels/keys)
-                out: list[bytes] = [pkt]
-                for _ in range(128):
-                    if self._send_q.empty():
-                        break
+                # Coalesce consecutive pointer moves without dropping button changes
+                batch = bytearray(pkt)
+                while not self._send_q.empty():
                     nxt = self._send_q.get_nowait()
                     if nxt is None:
                         return
-                    if (
-                        len(nxt) == 6
-                        and nxt[0] == 5
-                        and len(out[-1]) == 6
-                        and out[-1][0] == 5
-                        and out[-1][1] == nxt[1]
-                        and not (nxt[1] & 24)
-                    ):
-                        out[-1] = nxt
-                    else:
-                        out.append(nxt)
-                sock.sendall(out[0] if len(out) == 1 else b"".join(out))
+                    batch.extend(nxt)
+                sock.sendall(batch)
         except OSError:
             pass
 
     def _init_fb(self, w: int, h: int):
-        back = QImage(w, h, QImage.Format_RGB32)
-        back.fill(Qt.black)
-        self._back_fb = back
-        front = back.copy()
         with self._fb_lock:
             self._fb_w = w
             self._fb_h = h
-            self._fb = front
+            self._fb = QImage(w, h, QImage.Format_RGB32)
+            self._fb.fill(Qt.black)
         self._on_resize(w, h)
 
-    def _open_direct_usb_socket(self, device_id: int, port: int, udid: str | None) -> socket.socket:
-        try:
-            return usbmux_connect_device(device_id, port, timeout=4.0)
-        except Exception:
-            # USB device_id can change after cable wiggle/sleep -> refresh by UDID
-            usb_devs = usbmux_list_usb_devices()
-            cand = None
-            if udid:
-                for d in usb_devs:
-                    if d.get("udid") == udid:
-                        cand = d
-                        break
-            if cand is None and usb_devs:
-                cand = usb_devs[0]
-            if cand and cand.get("device_id") is not None:
-                return usbmux_connect_device(cand["device_id"], port, timeout=4.0)
-            raise
-
-    def _run(
-        self,
-        host: str,
-        port: int,
-        is_usb: bool,
-        usb_device_id: int | None,
-        usb_udid: str | None,
-        jpeg_quality: int | None,
-    ):
+    def _run(self, host: str, port: int, is_usb: bool):
         reason = "disconnected"
-        sock: socket.socket | None = None
-        rfile = None
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            if is_usb and usb_device_id is not None:
-                sock = self._open_direct_usb_socket(usb_device_id, port, usb_udid)
-                sock.settimeout(4.0)
-            else:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(4.0)
-                sock.connect((host, port))
-
+            sock.settimeout(4.0)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
@@ -346,33 +259,33 @@ class NativeRFBClient:
                     sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 15000, 3000))
             except OSError:
                 pass
+            sock.connect((host, port))
             self._sock = sock
-            rfile = sock.makefile("rb", buffering=262144)
 
             # 1. RFB handshake
-            ver = _read_exact(rfile, 12)
+            ver = _recv_exact(sock, 12)
             if not ver.startswith(b"RFB "):
                 raise ConnectionError("Invalid RFB header")
             sock.sendall(b"RFB 003.008\n")
 
-            nsec = _read_exact(rfile, 1)[0]
+            nsec = _recv_exact(sock, 1)[0]
             if nsec == 0:
                 raise ConnectionError("Server rejected connection")
-            sec_types = _read_exact(rfile, nsec)
+            sec_types = _recv_exact(sock, nsec)
             if 1 not in sec_types:
                 raise ConnectionError(f"Unsupported RFB security types: {list(sec_types)}")
             sock.sendall(b"\x01")
-            auth_res = struct.unpack(">I", _read_exact(rfile, 4))[0]
+            auth_res = struct.unpack(">I", _recv_exact(sock, 4))[0]
             if auth_res != 0:
                 raise ConnectionError("RFB authentication failed")
 
             # 2. ClientInit (shared=1) & ServerInit
             sock.sendall(b"\x01")
-            init = _read_exact(rfile, 24)
+            init = _recv_exact(sock, 24)
             fb_w, fb_h = struct.unpack(">HH", init[0:4])
             name_len = struct.unpack(">I", init[20:24])[0]
             if name_len > 0:
-                _read_exact(rfile, name_len)
+                _recv_exact(sock, name_len)
 
             self._zstreams = [zlib.decompressobj() for _ in range(4)]
             self._init_fb(fb_w, fb_h)
@@ -387,18 +300,13 @@ class NativeRFBClient:
             )
             sock.sendall(pf)
 
-            # 4. SetEncodings: Tight + CopyRect + Raw + DesktopSize + configurable JPEG quality + Compression level
-            if jpeg_quality is not None:
-                q = max(5, min(9, int(jpeg_quality)))
-                jpeg_enc = -32 + q
-            else:
-                jpeg_enc = ENC_JPEG_QUALITY_7 if is_usb else ENC_JPEG_QUALITY_6
+            # 4. SetEncodings: Tight + CopyRect + Raw + DesktopSize + JPEG quality + Compression level
             encs = [
                 ENC_TIGHT,
                 ENC_COPYRECT,
                 ENC_RAW,
                 ENC_DESKTOP_SIZE,
-                jpeg_enc,
+                ENC_JPEG_QUALITY_8 if is_usb else ENC_JPEG_QUALITY_6,
                 ENC_COMPRESS_LEVEL_1 if is_usb else ENC_COMPRESS_LEVEL_4,
             ]
             enc_pkt = struct.pack(">BBH", 2, 0, len(encs)) + b"".join(struct.pack(">i", e) for e in encs)
@@ -412,107 +320,55 @@ class NativeRFBClient:
 
             # Request initial full framebuffer
             self._send_q.put(struct.pack(">BBHHHH", 3, 0, 0, 0, self._fb_w, self._fb_h))
-            next_req_deadline = time.perf_counter()
 
-            # 5. Main RFB Server -> Client message loop (buffered reader + zero-alloc dirty-rect double-buffer)
+            # 5. Main RFB Server -> Client message loop
             while not self._stop.is_set():
-                mtype = _read_exact(rfile, 1)[0]
+                mtype = _recv_exact(sock, 1)[0]
                 if mtype == 0:  # FramebufferUpdate
-                    t_frame0 = time.perf_counter()
-                    self._cur_frame_bytes = 4
-                    _read_exact(rfile, 1)  # padding
-                    nrects = struct.unpack(">H", _read_exact(rfile, 2))[0]
-                    d_x0, d_y0 = 1_000_000, 1_000_000
-                    d_x1, d_y1 = 0, 0
-                    painter = QPainter(self._back_fb) if self._back_fb is not None else None
-                    try:
-                        for _ in range(nrects):
-                            rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _read_exact(rfile, 12))
-                            self._cur_frame_bytes += 12
-                            if enc == ENC_DESKTOP_SIZE:
-                                if rw > 0 and rh > 0:
-                                    if painter is not None:
-                                        painter.end()
-                                    self._init_fb(rw, rh)
-                                    painter = QPainter(self._back_fb) if self._back_fb is not None else None
-                                    d_x0, d_y0, d_x1, d_y1 = 0, 0, rw, rh
-                            elif enc == ENC_RAW:
-                                raw = _read_exact(rfile, rw * rh * 4)
-                                self._cur_frame_bytes += len(raw)
-                                if painter is not None:
-                                    patch = QImage(raw, rw, rh, rw * 4, QImage.Format_RGB32)
-                                    painter.drawImage(rx, ry, patch)
-                                if rx < d_x0: d_x0 = rx
-                                if ry < d_y0: d_y0 = ry
-                                if rx + rw > d_x1: d_x1 = rx + rw
-                                if ry + rh > d_y1: d_y1 = ry + rh
-                            elif enc == ENC_COPYRECT:
-                                sx, sy = struct.unpack(">HH", _read_exact(rfile, 4))
-                                self._cur_frame_bytes += 4
-                                if painter is not None and self._back_fb is not None:
-                                    sub = self._back_fb.copy(sx, sy, rw, rh)
-                                    painter.drawImage(rx, ry, sub)
-                                if rx < d_x0: d_x0 = rx
-                                if ry < d_y0: d_y0 = ry
-                                if rx + rw > d_x1: d_x1 = rx + rw
-                                if ry + rh > d_y1: d_y1 = ry + rh
-                            elif enc == ENC_TIGHT:
-                                self._decode_tight_rect(rfile, painter, rx, ry, rw, rh)
-                                if rx < d_x0: d_x0 = rx
-                                if ry < d_y0: d_y0 = ry
-                                if rx + rw > d_x1: d_x1 = rx + rw
-                                if ry + rh > d_y1: d_y1 = ry + rh
-                            else:
-                                raise ConnectionError(f"Unsupported RFB encoding: {enc}")
-                    finally:
-                        if painter is not None:
-                            painter.end()
+                    _recv_exact(sock, 1)  # padding
+                    nrects = struct.unpack(">H", _recv_exact(sock, 2))[0]
+                    for _ in range(nrects):
+                        rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _recv_exact(sock, 12))
+                        if enc == ENC_DESKTOP_SIZE:
+                            if rw > 0 and rh > 0:
+                                self._init_fb(rw, rh)
+                        elif enc == ENC_RAW:
+                            raw = _recv_exact(sock, rw * rh * 4)
+                            patch = QImage(raw, rw, rh, rw * 4, QImage.Format_RGB32)
+                            with self._fb_lock:
+                                if self._fb is not None:
+                                    p = QPainter(self._fb)
+                                    p.drawImage(rx, ry, patch)
+                                    p.end()
+                        elif enc == ENC_COPYRECT:
+                            sx, sy = struct.unpack(">HH", _recv_exact(sock, 4))
+                            with self._fb_lock:
+                                if self._fb is not None:
+                                    sub = self._fb.copy(sx, sy, rw, rh)
+                                    p = QPainter(self._fb)
+                                    p.drawImage(rx, ry, sub)
+                                    p.end()
+                        elif enc == ENC_TIGHT:
+                            self._decode_tight_rect(sock, rx, ry, rw, rh)
+                        else:
+                            raise ConnectionError(f"Unsupported RFB encoding: {enc}")
 
-                    # Zero-alloc in-place dirty-rect blit into pre-allocated front buffer (eliminates 4MB/frame heap churn)
-                    if self._back_fb is not None and d_x1 > d_x0 and d_y1 > d_y0:
-                        dirty = QRect(d_x0, d_y0, d_x1 - d_x0, d_y1 - d_y0)
-                        with self._fb_lock:
-                            if self._fb is not None and self._fb.size() == self._back_fb.size():
-                                fp = QPainter(self._fb)
-                                fp.drawImage(dirty, self._back_fb, dirty)
-                                fp.end()
-
-                    dt_ms = (time.perf_counter() - t_frame0) * 1000.0
-                    with self._stat_lock:
-                        self._stat_frames += 1
-                        self._stat_bytes += self._cur_frame_bytes
-                        self._stat_decode_ms += dt_ms
-
-                    # Pipeline immediately when uncapped OR during active user input (zero input lag!);
-                    # otherwise pace next request from last_req_ts so RTT is not added on top of sleep.
-                    cap = self._max_fps
-                    now = time.perf_counter()
-                    active_input = (now - self._last_input_ts) < 0.25
-                    if cap <= 0 or active_input:
-                        next_req_deadline = now
-                        self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
-                        self._on_frame()
-                    else:
-                        self._on_frame()
-                        interval = 1.0 / cap
-                        wait_s = (next_req_deadline + interval) - now
-                        if wait_s > 0.002:
-                            if self._stop.wait(wait_s):
-                                break
-                        next_req_deadline = time.perf_counter()
-                        self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
+                    # Pipeline next incremental update BEFORE notifying UI so iPhone encodes next frame in parallel
+                    self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
+                    self._stat_frames += 1
+                    self._on_frame()
 
                 elif mtype == 1:  # SetColorMapEntries
-                    _read_exact(rfile, 3)
-                    ncolors = struct.unpack(">H", _read_exact(rfile, 2))[0]
-                    _read_exact(rfile, ncolors * 6)
+                    _recv_exact(sock, 3)
+                    ncolors = struct.unpack(">H", _recv_exact(sock, 2))[0]
+                    _recv_exact(sock, ncolors * 6)
                 elif mtype == 2:  # Bell
                     pass
                 elif mtype == 3:  # ServerCutText (ignored — handled by UTF-8 USB Media API)
-                    _read_exact(rfile, 3)
-                    tlen = struct.unpack(">I", _read_exact(rfile, 4))[0]
+                    _recv_exact(sock, 3)
+                    tlen = struct.unpack(">I", _recv_exact(sock, 4))[0]
                     if tlen > 0:
-                        _read_exact(rfile, tlen)
+                        _recv_exact(sock, tlen)
                 else:
                     raise ConnectionError(f"Unknown RFB server message: {mtype}")
         except Exception as e:
@@ -521,39 +377,39 @@ class NativeRFBClient:
             self._stop.set()
             self._send_q.put(None)
             self._sock = None
-            if rfile is not None:
-                try:
-                    rfile.close()
-                except OSError:
-                    pass
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+            try:
+                sock.close()
+            except OSError:
+                pass
             self._on_disconnected(reason)
 
-    def _decode_tight_rect(self, stream, painter: QPainter | None, rx: int, ry: int, rw: int, rh: int):
-        cc = _read_exact(stream, 1)[0]
+    def _decode_tight_rect(self, sock: socket.socket, rx: int, ry: int, rw: int, rh: int):
+        cc = _recv_exact(sock, 1)[0]
         for i in range(4):
             if cc & (1 << i):
                 self._zstreams[i] = zlib.decompressobj()
 
         sub = (cc >> 4) & 0x0F
         if sub == 0x08:  # FillCompression (3-byte TPIXEL RGB)
-            rgb = _read_exact(stream, 3)
-            if painter is not None:
-                painter.fillRect(rx, ry, rw, rh, QColor(rgb[0], rgb[1], rgb[2]))
+            rgb = _recv_exact(sock, 3)
+            col = QColor(rgb[0], rgb[1], rgb[2])
+            with self._fb_lock:
+                if self._fb is not None:
+                    p = QPainter(self._fb)
+                    p.fillRect(rx, ry, rw, rh, col)
+                    p.end()
             return
 
         if sub == 0x09:  # JpegCompression
-            jlen = _read_compact_len(stream)
-            jdata = _read_exact(stream, jlen)
-            self._cur_frame_bytes += jlen
-            if painter is not None:
-                img = QImage.fromData(jdata, "JPG")
-                if not img.isNull():
-                    painter.drawImage(rx, ry, img)
+            jlen = _read_compact_len(sock)
+            jdata = _recv_exact(sock, jlen)
+            img = QImage.fromData(jdata, "JPG")
+            if not img.isNull():
+                with self._fb_lock:
+                    if self._fb is not None:
+                        p = QPainter(self._fb)
+                        p.drawImage(rx, ry, img)
+                        p.end()
             return
 
         if sub & 0x08:
@@ -562,13 +418,13 @@ class NativeRFBClient:
         # BasicCompression
         stream_id = (cc >> 4) & 0x03
         read_filter = bool(cc & 0x40)
-        filter_id = _read_exact(stream, 1)[0] if read_filter else 0
+        filter_id = _recv_exact(sock, 1)[0] if read_filter else 0
 
         palette = None
         num_colors = 0
         if filter_id == 1:  # PaletteFilter
-            num_colors = _read_exact(stream, 1)[0] + 1
-            pal_bytes = _read_exact(stream, num_colors * 3)
+            num_colors = _recv_exact(sock, 1)[0] + 1
+            pal_bytes = _recv_exact(sock, num_colors * 3)
             palette = [
                 qRgb(pal_bytes[i * 3], pal_bytes[i * 3 + 1], pal_bytes[i * 3 + 2])
                 for i in range(num_colors)
@@ -580,16 +436,12 @@ class NativeRFBClient:
             raise ConnectionError(f"Unknown Tight filter: {filter_id}")
 
         if uncomp_len < 12:
-            raw = _read_exact(stream, uncomp_len)
-            self._cur_frame_bytes += len(raw)
+            raw = _recv_exact(sock, uncomp_len)
         else:
-            clen = _read_compact_len(stream)
-            cdata = _read_exact(stream, clen)
-            self._cur_frame_bytes += clen
+            clen = _read_compact_len(sock)
+            cdata = _recv_exact(sock, clen)
             raw = self._zstreams[stream_id].decompress(cdata)
 
-        if painter is None:
-            return
         if filter_id == 1 and palette is not None:
             if num_colors <= 2:
                 bpl = (rw + 7) // 8
@@ -604,7 +456,11 @@ class NativeRFBClient:
         else:
             patch = QImage(raw, rw, rh, rw * 3, QImage.Format_RGB888)
 
-        painter.drawImage(rx, ry, patch)
+        with self._fb_lock:
+            if self._fb is not None:
+                p = QPainter(self._fb)
+                p.drawImage(rx, ry, patch)
+                p.end()
 
 
 class NativeVNCViewport(QWidget):
@@ -641,38 +497,23 @@ class NativeVNCViewport(QWidget):
         )
         self._frame_ready.connect(self._on_frame_ready)
         self._button_mask = 0
-        self._last_move_ts = 0.0
         self._dragging_files = False
         self._placeholder_text = "Đang kết nối fakeRemote...\n\nGõ full bàn phím & kéo thả Ảnh / Video thẳng vào đây!"
         self._has_frame = False
         self._paint_pending = False
 
-    def connect_to(
-        self,
-        host: str,
-        port: int,
-        is_usb: bool = True,
-        usb_device_id: int | None = None,
-        usb_udid: str | None = None,
-        jpeg_quality: int | None = None,
-        max_fps: int = 0,
-    ):
+    def connect_to(self, host: str, port: int, is_usb: bool = True, **_kwargs):
         self._has_frame = False
         self._button_mask = 0
         self._placeholder_text = "Đang kết nối màn hình iPhone..."
         self.update()
-        self._client.start(
-            host,
-            port,
-            is_usb=is_usb,
-            usb_device_id=usb_device_id,
-            usb_udid=usb_udid,
-            jpeg_quality=jpeg_quality,
-            max_fps=max_fps,
-        )
+        self._client.start(host, port, is_usb=is_usb)
 
     def set_max_fps(self, max_fps: int):
         self._client.set_max_fps(max_fps)
+
+    def consume_stats(self) -> tuple[int, int, float]:
+        return self._client.consume_stats()
 
     def disconnect_vnc(self):
         self._button_mask = 0
@@ -682,9 +523,6 @@ class NativeVNCViewport(QWidget):
 
     def is_connected(self) -> bool:
         return self._client.connected
-
-    def consume_stats(self) -> tuple[int, int, float]:
-        return self._client.consume_stats()
 
     def release_modifiers(self):
         self._client.release_modifiers()

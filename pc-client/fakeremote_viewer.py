@@ -2388,11 +2388,10 @@ class FakeRemoteViewer(QMainWindow):
         self.active_usb_device_id = None
 
     def _ensure_usb_forwarders(self, device_id: int, udid: str | None = None):
-        if self.active_usb_device_id == device_id and "media" in self.usb_forwarders:
+        if self.active_usb_device_id == device_id and "vnc" in self.usb_forwarders and "media" in self.usb_forwarders:
             return
         self._clear_usb_forwarders()
-        # VNC (5901) now connects directly to usbmuxd inside NativeRFBClient (zero loopback hop);
-        # only HTTP Media/Clipboard/RRS (5910) uses USBPortForwarder.
+        self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=False, udid=udid)
         self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port, udid=udid)
         self.active_usb_device_id = device_id
 
@@ -2410,9 +2409,7 @@ class FakeRemoteViewer(QMainWindow):
             return ("", 0, False)
         if dev["mode"] == "usb" and dev.get("device_id") is not None:
             self._ensure_usb_forwarders(dev["device_id"], dev.get("udid"))
-            if kind == "vnc":
-                return ("127.0.0.1", self.vnc_port, True)
-            return ("127.0.0.1", self.usb_forwarders["media"].local_port, True)
+            return ("127.0.0.1", self.usb_forwarders[kind].local_port, True)
         port = self.vnc_port if kind == "vnc" else self.media_port
         return (dev["ip"], port, False)
 
@@ -2704,18 +2701,7 @@ class FakeRemoteViewer(QMainWindow):
         self.setWindowTitle(f"fakeRemote ({tag})")
         self.status_lbl.setText(f"Đang kết nối ({tag})...")
         self.status_lbl.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 600;")
-        if is_usb:
-            self.viewport.connect_to(
-                host,
-                self.vnc_port,
-                is_usb=True,
-                usb_device_id=dev.get("device_id"),
-                usb_udid=dev.get("udid"),
-                jpeg_quality=self.usb_jpeg_quality,
-                max_fps=self.max_fps,
-            )
-        else:
-            self.viewport.connect_to(host, vnc_p, is_usb=False, jpeg_quality=6, max_fps=self.max_fps)
+        self.viewport.connect_to(host, vnc_p, is_usb=is_usb)
 
     def _update_capcut_btn(self):
         if not hasattr(self, "capcut_btn"):
