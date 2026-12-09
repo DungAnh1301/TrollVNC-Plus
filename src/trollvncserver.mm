@@ -1633,6 +1633,9 @@ NS_INLINE void unlockAllClientsBlocking(void) {
     rfbReleaseClientIterator(it);
 }
 
+static int gClientCount = 0;
+static BOOL gIsCaptureStarted = NO;
+
 static void handleFramebuffer(CMSampleBufferRef sampleBuffer) {
 
 #if DEBUG
@@ -2468,7 +2471,7 @@ static void tvFastInputPointer(int buttonMask, int lastMask, int x, int y, int f
             gFastWheelQ = dispatch_queue_create("com.fakeremote.fastwheel", DISPATCH_QUEUE_SERIAL);
         });
         dispatch_async(gFastWheelQ, ^{
-            [gen dragFromPoint:pt toPoint:endPt duration:0.06];
+            [gen dragLinearWithStartPoint:pt endPoint:endPt duration:0.06];
         });
     }
 }
@@ -2675,7 +2678,7 @@ static int gTvCtlListenFd = -1;
 static dispatch_source_t gTvCtlAcceptSource = NULL;
 
 // Number of connected clients
-static int gClientCount = 0;
+// gClientCount declared above handleFramebuffer
 
 // Subscribers for control change notifications (store as NSNumber wrapping fd)
 static NSMutableSet<NSNumber *> *gTvCtlSubscribers = nil;
@@ -3226,7 +3229,7 @@ static void tvPublishClientDisconnectedNotif(NSString *host) {
 
 #pragma mark - Client Handlers
 
-static BOOL gIsCaptureStarted = NO;
+// gIsCaptureStarted declared above handleFramebuffer
 static BOOL gIsClipboardStarted = NO;
 
 #if !TARGET_OS_SIMULATOR
