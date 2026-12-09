@@ -41,8 +41,9 @@ static std::atomic<bool> gForceKeyframe(false);
 static VTCompressionSessionRef gVTSession = NULL;
 static int gVTEncWidth = 0;
 static int gVTEncHeight = 0;
-static int64_t gVTFrameIndex = 0;
-static std::atomic<int> gVTBitrateBps(12000000); // Default 12 Mbps (Full HD — crisp text & smooth 60fps)
+static std::atomic<int> gVTBitrateKbps(12000); // 3000=SD, 6000=HD, 12000=Full HD, 20000=Ultra HD
+static int gVTSessionKbps = 0;
+static std::atomic<uint64_t> gSettleGen(0);
 
 static void configureClientSocket(int fd, int sndBufBytes, int timeoutSec) {
     int yes = 1;
@@ -246,13 +247,24 @@ static void destroyVTSession(void) {
     gVTEncHeight = 0;
 }
 
+static float qualityForPresetKbps(int kbps) {
+    if (kbps <= 3500)
+        return 0.55f; // SD
+    if (kbps <= 7500)
+        return 0.75f; // HD
+    if (kbps <= 15000)
+        return 0.90f; // Full HD (crisp text)
+    return 0.97f;     // Ultra HD (near-lossless)
+}
+
 static BOOL ensureVTSession(int width, int height) {
     // VideoToolbox H.264 requires even dimensions
     int encW = width & ~1;
     int encH = height & ~1;
     if (encW <= 0 || encH <= 0)
         return NO;
-    if (gVTSession && gVTEncWidth == encW && gVTEncHeight == encH)
+    int targetKbps = gVTBitrateKbps.load(std::memory_order_relaxed);
+    if (gVTSession && gVTEncWidth == encW && gVTEncHeight == encH && gVTSessionKbps == targetKbps)
         return YES;
 
     destroyVTSession();
@@ -277,19 +289,20 @@ static BOOL ensureVTSession(int width, int height) {
     VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
 
-    float quality = 0.85f;
+    // Use true Constant-Quality mode (WITHOUT AverageBitRate which starves static frames to 5KB/QP42 on iOS!)
+    // paired with DataRateLimits ceiling so frame 1 and static UI text are immediately razor-sharp.
+    float quality = qualityForPresetKbps(targetKbps);
     CFNumberRef qRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &quality);
     if (qRef) {
         VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_Quality, qRef);
         CFRelease(qRef);
     }
 
-    int bitRate = gVTBitrateBps.load(std::memory_order_relaxed);
-    CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bitRate);
-    if (brRef) {
-        VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
-        CFRelease(brRef);
-    }
+    int maxBytesPerSec = (targetKbps * 1000) / 8;
+    if (maxBytesPerSec < 250000)
+        maxBytesPerSec = 250000;
+    NSArray *limits = @[ @(maxBytesPerSec), @(1.0) ];
+    VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
 
     int maxKeyInterval = 120;
     CFNumberRef kiRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxKeyInterval);
@@ -308,8 +321,9 @@ static BOOL ensureVTSession(int width, int height) {
     VTCompressionSessionPrepareToEncodeFrames(gVTSession);
     gVTEncWidth = encW;
     gVTEncHeight = encH;
+    gVTSessionKbps = targetKbps;
     gForceKeyframe.store(true, std::memory_order_relaxed);
-    TVLog(@"FastStream: H.264 High Profile ready (%dx%d @ %d kbps, Q=0.85, 0 B-frames)", encW, encH, bitRate / 1000);
+    TVLog(@"FastStream: H.264 High Profile ready (%dx%d Q=%.2f cap=%dkbps)", encW, encH, quality, targetKbps);
     return YES;
 }
 
@@ -318,22 +332,9 @@ static void applyLiveBitrateKbps(int kbps) {
         kbps = 1000;
     if (kbps > 30000)
         kbps = 30000;
-    int bps = kbps * 1000;
-    gVTBitrateBps.store(bps, std::memory_order_relaxed);
-    if (!gEncodeQueue)
-        return;
-    dispatch_async(gEncodeQueue, ^{
-        if (gVTSession) {
-            int br = bps;
-            CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &br);
-            if (brRef) {
-                VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
-                CFRelease(brRef);
-            }
-            gForceKeyframe.store(true, std::memory_order_relaxed);
-            TVLog(@"FastStream: live bitrate updated to %d kbps", kbps);
-        }
-    });
+    gVTBitrateKbps.store(kbps, std::memory_order_relaxed);
+    // Recreate session cleanly on next frame so Quality + DataRateLimits take full effect immediately
+    gForceKeyframe.store(true, std::memory_order_relaxed);
     if (gForceFrameCb) {
         dispatch_async(dispatch_get_main_queue(), gForceFrameCb);
     }
@@ -347,10 +348,13 @@ void tvFastStreamEncodePixelBuffer(CVPixelBufferRef pixelBuffer, int rotQ) {
     int h = (int)CVPixelBufferGetHeight(pixelBuffer);
     CVPixelBufferRetain(pixelBuffer);
 
+    uint64_t myGen = gSettleGen.fetch_add(1, std::memory_order_relaxed) + 1;
+
     dispatch_async(gEncodeQueue, ^{
         @autoreleasepool {
             if (gVideoClientCount.load(std::memory_order_relaxed) > 0 && ensureVTSession(w, h)) {
-                CMTime pts = CMTimeMake(gVTFrameIndex++, 60);
+                // Real wall-clock PTS (ms) so VideoToolbox rate controller never misjudges sparse screen frames
+                CMTime pts = CMTimeMakeWithSeconds(CFAbsoluteTimeGetCurrent(), 1000);
                 CFDictionaryRef frameProps = NULL;
                 if (gForceKeyframe.exchange(false, std::memory_order_relaxed)) {
                     const void *keys[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
@@ -370,6 +374,15 @@ void tvFastStreamEncodePixelBuffer(CVPixelBufferRef pixelBuffer, int rotQ) {
                     CFRelease(frameProps);
             }
             CVPixelBufferRelease(pixelBuffer);
+        }
+    });
+
+    // Debounced 180ms settle refinement: once screen stops moving, send 1 crisp IDR keyframe to clear any transition ghosting
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (gSettleGen.load(std::memory_order_relaxed) == myGen && gVideoClientCount.load(std::memory_order_relaxed) > 0) {
+            gForceKeyframe.store(true, std::memory_order_relaxed);
+            if (gForceFrameCb)
+                gForceFrameCb();
         }
     });
 }
