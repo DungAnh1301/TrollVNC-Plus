@@ -32,7 +32,6 @@ static int gMediaPort = 5910;
 static int gMediaVncPort = 5901;
 static NSInteger gCachedClipChangeCount = -1;
 static NSString *gCachedClipText = @"";
-static CFAbsoluteTime gLastClipVerifyTime = 0;
 
 static NSString *const kFallbackDownloadsDir = @"/var/mobile/Media/Downloads/fakeRemote";
 static NSString *const kTempDir = @"/var/mobile/Library/Caches/TrollVNCPlus";
@@ -458,17 +457,15 @@ static void handleDownloadPhoto(int fd, NSDictionary<NSString *, NSString *> *qu
 }
 
 static void handleGetClipboard(int fd) {
-    // Non-blocking with 1.5s timeout + changeCount cache (re-verified every 4s to detect wipes/expiration)
+    // Non-blocking with 1.5s timeout + changeCount cache: ONLY read pb.string when user actually copies (0ms IPC when idle)
     __block NSString *text = gCachedClipText ?: @"";
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         NSInteger cc = pb.changeCount;
-        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (cc != gCachedClipChangeCount || (now - gLastClipVerifyTime) > 4.0) {
+        if (cc != gCachedClipChangeCount) {
             gCachedClipChangeCount = cc;
             gCachedClipText = [pb.string copy] ?: @"";
-            gLastClipVerifyTime = now;
         }
         text = gCachedClipText ?: @"";
         dispatch_semaphore_signal(sem);
@@ -515,7 +512,6 @@ static void handleSetClipboard(int fd,
         finalCC = pb.changeCount;
         gCachedClipText = [text copy];
         gCachedClipChangeCount = finalCC;
-        gLastClipVerifyTime = CFAbsoluteTimeGetCurrent();
         dispatch_semaphore_signal(sem);
     });
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
