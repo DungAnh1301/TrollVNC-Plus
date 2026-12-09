@@ -2580,6 +2580,8 @@ class FakeRemoteViewer(QMainWindow):
         self.setWindowTitle(f"fakeRemote — {dev_label}" if dev_label else f"fakeRemote ({tag})")
         if dev and dev.get("udid"):
             self.dev_combo.setToolTip(f"{dev_label}\nUDID: {dev.get('udid')}")
+        elif dev and dev.get("ip"):
+            self.dev_combo.setToolTip(f"{dev_label}\nIP: {dev.get('ip')}")
         self.status_lbl.setText(f"● {short_tag}")
         self.status_lbl.setToolTip(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
         self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")

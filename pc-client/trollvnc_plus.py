@@ -702,6 +702,25 @@ def usbmux_query_device_info(dev_id: int, timeout: float = 1.2) -> dict:
     return out
 
 
+def wifi_query_device_info(ip: str, media_port: int, timeout: float = 0.8) -> dict:
+    """Query iPhone deviceName, model, iosVersion from /api/ping over Wi-Fi (backwards-compatible)."""
+    out = {"name": "", "model": "", "ios_version": ""}
+    try:
+        r = requests.get(f"http://{ip}:{media_port}/api/ping", timeout=timeout)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, dict) and data.get("ok"):
+                name = str(data.get("deviceName") or "").strip()
+                raw_model = str(data.get("model") or "").strip()
+                ios_ver = str(data.get("iosVersion") or "").strip()
+                out["name"] = name
+                out["model"] = _IPHONE_MODEL_MAP.get(raw_model, raw_model)
+                out["ios_version"] = ios_ver
+    except Exception:
+        pass
+    return out
+
+
 class ScanDevicesWorker(QThread):
     found_signal = Signal(list)
     log_signal = Signal(str)
@@ -808,22 +827,39 @@ class ScanDevicesWorker(QThread):
 
             for ip in sorted(by_ip.keys(), key=lambda x: [int(p) for p in x.split(".")]):
                 info = by_ip[ip]
-                if info["vnc"] and info["media"]:
-                    tag = "fakeRemote (Wi-Fi)"
-                elif info["media"]:
-                    tag = "Chỉ có Media (Wi-Fi)"
+                dev_name = ""
+                model = ""
+                ios_ver = ""
+                if info["media"]:
+                    winfo = wifi_query_device_info(ip, self.media_port)
+                    dev_name = winfo.get("name", "")
+                    model = winfo.get("model", "")
+                    ios_ver = winfo.get("ios_version", "")
+                last_oct = ip.split(".")[-1]
+                if dev_name:
+                    if model and ios_ver:
+                        label = f"{dev_name} · {model} ({ios_ver}) · .{last_oct}"
+                    elif ios_ver:
+                        label = f"{dev_name} ({ios_ver}) · .{last_oct}"
+                    else:
+                        label = f"{dev_name} · {ip}"
+                elif model and ios_ver:
+                    label = f"iPhone {model} ({ios_ver}) · .{last_oct}"
                 else:
-                    tag = "Chỉ có VNC (Wi-Fi)"
+                    label = ip if info["media"] else f"{ip} (VNC)"
                 devices.append(
                     {
                         "key": f"wifi:{ip}",
                         "mode": "wifi",
                         "device_id": None,
                         "udid": None,
+                        "name": dev_name,
+                        "model": model,
+                        "ios_version": ios_ver,
                         "ip": ip,
                         "vnc": info["vnc"],
                         "media": info["media"],
-                        "label": ip if info["media"] else f"{ip} (VNC)",
+                        "label": label,
                     }
                 )
 

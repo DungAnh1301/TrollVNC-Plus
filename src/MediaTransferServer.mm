@@ -21,6 +21,7 @@
 #import <netinet/in.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
+#import <sys/utsname.h>
 #import <unistd.h>
 
 static int gMediaListenFD = -1;
@@ -267,6 +268,12 @@ static BOOL saveFileToPhotos(NSString *filePath, BOOL isVideo, NSString *albumNa
 
 static void handlePing(int fd) {
     NSInteger authStatus = (NSInteger)[PHPhotoLibrary authorizationStatus];
+    NSString *devName = [UIDevice currentDevice].name ?: @"";
+    NSString *iosVer = [UIDevice currentDevice].systemVersion ?: @"";
+    struct utsname u;
+    memset(&u, 0, sizeof(u));
+    uname(&u);
+    NSString *hwModel = [NSString stringWithUTF8String:u.machine] ?: @"";
     sendJSONResponse(fd, 200, @"OK", @{
         @"ok" : @YES,
         @"service" : @"TrollVNC-Plus",
@@ -275,6 +282,9 @@ static void handlePing(int fd) {
         @"photosAuth" : @(authStatus),
         @"filesDir" : resolveDownloadsDir(),
         @"uid" : @(getuid()),
+        @"deviceName" : devName,
+        @"model" : hwModel,
+        @"iosVersion" : iosVer,
     });
 }
 
