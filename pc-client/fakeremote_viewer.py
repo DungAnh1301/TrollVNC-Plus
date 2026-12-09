@@ -1025,6 +1025,20 @@ class SetupDialog(QDialog):
         r_q.addWidget(self.quality_combo, 1)
         cfg.addLayout(r_q)
 
+        r_fps = QHBoxLayout()
+        r_fps.addWidget(QLabel("Giới hạn FPS tối đa:"))
+        self.fps_combo = QComboBox()
+        self.fps_combo.addItem("Không giới hạn (mượt tối đa, 50–60 FPS)", 0)
+        self.fps_combo.addItem("45 FPS (mượt cao, giảm nhẹ tải iPhone)", 45)
+        self.fps_combo.addItem("30 FPS (khuyên dùng — mượt & mát máy SE3)", 30)
+        self.fps_combo.addItem("24 FPS (nhẹ máy, treo lâu nhiều giờ)", 24)
+        self.fps_combo.addItem("15 FPS (siêu tiết kiệm pin & nhiệt iPhone)", 15)
+        f_idx = self.fps_combo.findData(parent.max_fps)
+        if f_idx >= 0:
+            self.fps_combo.setCurrentIndex(f_idx)
+        r_fps.addWidget(self.fps_combo, 1)
+        cfg.addLayout(r_fps)
+
         # --- CapCut Auto-Send Section ---
         sep = QFrame()
         sep.setFrameShape(QFrame.HLine)
@@ -1194,6 +1208,8 @@ class SetupDialog(QDialog):
         self.viewer.upload_album = self.album_combo.currentText().strip()
         self.viewer.auto_convert_video = self.ffmpeg_chk.isChecked()
         self.viewer.usb_jpeg_quality = int(self.quality_combo.currentData() or 7)
+        self.viewer.max_fps = int(self.fps_combo.currentData() or 0)
+        self.viewer.viewport.set_max_fps(self.viewer.max_fps)
         self.viewer.vnc_port = int(self.vnc_port_edit.text().strip() or "5901")
         self.viewer.media_port = int(self.media_port_edit.text().strip() or "5910")
         self.viewer.capcut_watch_dir = self.capcut_dir_edit.text().strip() or _default_capcut_dir()
@@ -1424,6 +1440,7 @@ class FakeRemoteViewer(QMainWindow):
         self.vnc_port = 5901
         self.media_port = 5910
         self.usb_jpeg_quality = 7
+        self.max_fps = 0
         self.upload_target = "auto"
         self.upload_album = "PC Transfers"
         self.auto_convert_video = find_ffmpeg() is not None
@@ -1542,6 +1559,9 @@ class FakeRemoteViewer(QMainWindow):
             uq = int(data.get("usb_jpeg_quality", self.usb_jpeg_quality) or 7)
             if uq in (6, 7, 8):
                 self.usb_jpeg_quality = uq
+            mf = int(data.get("max_fps", self.max_fps) or 0)
+            if mf in (0, 15, 24, 30, 45, 60):
+                self.max_fps = mf
             self.capcut_auto_send = bool(data.get("capcut_auto_send", False))
             watch_dir = data.get("capcut_watch_dir", "")
             if watch_dir and os.path.isdir(watch_dir):
@@ -1573,6 +1593,7 @@ class FakeRemoteViewer(QMainWindow):
             "vnc_port": self.vnc_port,
             "media_port": self.media_port,
             "usb_jpeg_quality": self.usb_jpeg_quality,
+            "max_fps": self.max_fps,
             "capcut_auto_send": self.capcut_auto_send,
             "capcut_watch_dir": self.capcut_watch_dir,
             "capcut_include_subfolders": self.capcut_include_subfolders,
@@ -2562,22 +2583,23 @@ class FakeRemoteViewer(QMainWindow):
             self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
             return
         frames, nbytes, dec_ms = self.viewport.consume_stats()
+        cap_txt = f"{self.max_fps} FPS" if self.max_fps > 0 else "Không giới hạn"
         if frames <= 0:
             self.fps_lbl.setText("0 FPS")
             self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
             self.fps_lbl.setToolTip(
                 f"Màn hình iPhone đang đứng yên (0 FPS — tiết kiệm pin & CPU)\n"
-                f"Chế độ nén USB hiện tại: JPEG Q{self.usb_jpeg_quality}"
+                f"Giới hạn FPS: {cap_txt} | USB JPEG Q{self.usb_jpeg_quality}"
             )
             return
         kb_per_frame = (nbytes / 1024.0) / frames
         mb_per_sec = nbytes / (1024.0 * 1024.0)
         avg_dec = dec_ms / frames
-        color = "#3fb950" if frames >= 30 else ("#38bdf8" if frames >= 12 else "#94a3b8")
+        color = "#3fb950" if frames >= 24 else ("#38bdf8" if frames >= 12 else "#94a3b8")
         self.fps_lbl.setText(f"{frames} FPS")
         self.fps_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 700;")
         self.fps_lbl.setToolTip(
-            f"Tốc độ khung hình: {frames} FPS\n"
+            f"Tốc độ khung hình: {frames} FPS (Giới hạn: {cap_txt})\n"
             f"Dung lượng TB: {kb_per_frame:.0f} KB/frame ({mb_per_sec:.2f} MB/s)\n"
             f"Giải mã PC: {avg_dec:.1f} ms/frame | USB JPEG Q{self.usb_jpeg_quality}"
         )
@@ -2668,9 +2690,10 @@ class FakeRemoteViewer(QMainWindow):
                 usb_device_id=dev.get("device_id"),
                 usb_udid=dev.get("udid"),
                 jpeg_quality=self.usb_jpeg_quality,
+                max_fps=self.max_fps,
             )
         else:
-            self.viewport.connect_to(host, vnc_p, is_usb=False, jpeg_quality=6)
+            self.viewport.connect_to(host, vnc_p, is_usb=False, jpeg_quality=6, max_fps=self.max_fps)
 
     def _update_capcut_btn(self):
         if not hasattr(self, "capcut_btn"):

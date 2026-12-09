@@ -147,6 +147,7 @@ class NativeRFBClient:
         self._tx_thread: threading.Thread | None = None
         self._held_keys: set[int] = set()
         self._zstreams = [zlib.decompressobj() for _ in range(4)]
+        self._max_fps: int = 0  # 0 = unlimited; >0 = pace FramebufferUpdateRequest to reduce iPhone CPU/heat
         self._stat_lock = threading.Lock()
         self._stat_frames = 0
         self._stat_bytes = 0
@@ -187,6 +188,9 @@ class NativeRFBClient:
         painter.drawImage(target_rect, img)
         return True
 
+    def set_max_fps(self, max_fps: int):
+        self._max_fps = max(0, int(max_fps or 0))
+
     def start(
         self,
         host: str,
@@ -195,9 +199,11 @@ class NativeRFBClient:
         usb_device_id: int | None = None,
         usb_udid: str | None = None,
         jpeg_quality: int | None = None,
+        max_fps: int = 0,
     ):
         self.stop()
         self._stop.clear()
+        self._max_fps = max(0, int(max_fps or 0))
         self._send_q = queue.Queue()
         self._held_keys.clear()
         self._rx_thread = threading.Thread(
@@ -405,6 +411,7 @@ class NativeRFBClient:
 
             # Request initial full framebuffer
             self._send_q.put(struct.pack(">BBHHHH", 3, 0, 0, 0, self._fb_w, self._fb_h))
+            last_req_ts = time.perf_counter()
 
             # 5. Main RFB Server -> Client message loop (buffered reader + single QPainter/frame double-buffer)
             while not self._stop.is_set():
@@ -445,8 +452,7 @@ class NativeRFBClient:
                         if painter is not None:
                             painter.end()
 
-                    # Pipeline next incremental update BEFORE swapping/notifying UI so iPhone encodes next frame in parallel
-                    self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
+                    # Swap front buffer & notify UI immediately so display has zero added latency
                     if self._back_fb is not None:
                         front_snap = self._back_fb.copy()
                         with self._fb_lock:
@@ -457,6 +463,17 @@ class NativeRFBClient:
                         self._stat_bytes += self._cur_frame_bytes
                         self._stat_decode_ms += dt_ms
                     self._on_frame()
+
+                    # Pace next FramebufferUpdateRequest when Max FPS cap is active (cuts iPhone CPU/heat directly)
+                    cap = self._max_fps
+                    if cap > 0:
+                        min_interval = 1.0 / cap
+                        wait_s = min_interval - (time.perf_counter() - last_req_ts)
+                        if wait_s > 0.001:
+                            if self._stop.wait(wait_s):
+                                break
+                    last_req_ts = time.perf_counter()
+                    self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
 
                 elif mtype == 1:  # SetColorMapEntries
                     _read_exact(rfile, 3)
@@ -611,6 +628,7 @@ class NativeVNCViewport(QWidget):
         usb_device_id: int | None = None,
         usb_udid: str | None = None,
         jpeg_quality: int | None = None,
+        max_fps: int = 0,
     ):
         self._has_frame = False
         self._button_mask = 0
@@ -623,7 +641,11 @@ class NativeVNCViewport(QWidget):
             usb_device_id=usb_device_id,
             usb_udid=usb_udid,
             jpeg_quality=jpeg_quality,
+            max_fps=max_fps,
         )
+
+    def set_max_fps(self, max_fps: int):
+        self._client.set_max_fps(max_fps)
 
     def disconnect_vnc(self):
         self._button_mask = 0
