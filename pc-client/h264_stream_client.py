@@ -67,6 +67,7 @@ class H264StreamClient:
         self._bitrate_kbps = 12000
         self._stat_frames = 0
         self._stat_bytes = 0
+        self._stat_ms = 0.0
 
     @property
     def connected(self) -> bool:
@@ -79,9 +80,11 @@ class H264StreamClient:
     def consume_stats(self) -> tuple[int, int, float]:
         f = self._stat_frames
         b = self._stat_bytes
+        ms = self._stat_ms
         self._stat_frames = 0
         self._stat_bytes = 0
-        return f, b, 0.0
+        self._stat_ms = 0.0
+        return f, b, ms
 
     def set_max_fps(self, _max_fps: int):
         pass
@@ -122,6 +125,7 @@ class H264StreamClient:
         self._held_keys.clear()
         self._stat_frames = 0
         self._stat_bytes = 0
+        self._stat_ms = 0.0
         self._fb_w = 0
         self._fb_h = 0
 
@@ -266,6 +270,7 @@ class H264StreamClient:
 
             while not self._stop.is_set():
                 hdr = _recv_exact_stream(rfile, 13)
+                t_start = time.perf_counter()
                 if hdr[0:4] != b"H264":
                     raise ConnectionError("Invalid H.264 stream magic")
                 _enc_w, _enc_h, flags, plen = struct.unpack(">HHBI", hdr[4:13])
@@ -301,6 +306,7 @@ class H264StreamClient:
                         self._on_connected(dw, dh)
                     elif size_changed:
                         self._on_resize(dw, dh)
+                    self._stat_ms += (time.perf_counter() - t_start) * 1000.0
                     self._stat_frames += 1
                     self._on_frame()
         except Exception as e:

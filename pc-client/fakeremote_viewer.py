@@ -2607,25 +2607,29 @@ class FakeRemoteViewer(QMainWindow):
             self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
             return
         frames, nbytes, dec_ms = self.viewport.consume_stats()
-        cap_txt = f"{self.max_fps} FPS" if self.max_fps > 0 else "Không giới hạn"
+        preset_map = {3000: "SD", 6000: "HD", 12000: "Full HD", 20000: "Ultra HD"}
+        preset_txt = preset_map.get(self.h264_bitrate_kbps, f"{self.h264_bitrate_kbps // 1000}M")
         if frames <= 0:
-            self.fps_lbl.setText("0 FPS")
+            self.fps_lbl.setText("0 FPS · 0ms")
             self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
             self.fps_lbl.setToolTip(
                 f"Màn hình iPhone đang đứng yên (0 FPS — tiết kiệm pin & CPU)\n"
-                f"Giới hạn FPS: {cap_txt} | USB JPEG Q{self.usb_jpeg_quality}"
+                f"Chế độ H.264: {preset_txt}"
             )
             return
         kb_per_frame = (nbytes / 1024.0) / frames
-        mb_per_sec = nbytes / (1024.0 * 1024.0)
-        avg_dec = dec_ms / frames
+        mbps = (nbytes * 8.0) / 1_000_000.0
+        avg_ms = dec_ms / frames
         color = "#3fb950" if frames >= 24 else ("#38bdf8" if frames >= 12 else "#94a3b8")
-        self.fps_lbl.setText(f"{frames} FPS")
+        if nbytes > 0:
+            self.fps_lbl.setText(f"{frames} FPS · {avg_ms:.0f}ms · {mbps:.1f}M")
+        else:
+            self.fps_lbl.setText(f"{frames} FPS")
         self.fps_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 700;")
         self.fps_lbl.setToolTip(
-            f"Tốc độ khung hình: {frames} FPS (Giới hạn: {cap_txt})\n"
-            f"Dung lượng TB: {kb_per_frame:.0f} KB/frame ({mb_per_sec:.2f} MB/s)\n"
-            f"Giải mã PC: {avg_dec:.1f} ms/frame | USB JPEG Q{self.usb_jpeg_quality}"
+            f"Tốc độ khung hình: {frames} FPS | Chế độ: {preset_txt}\n"
+            f"Độ trễ nhận + giải mã: {avg_ms:.1f} ms/frame\n"
+            f"Lưu lượng thực tế: {mbps:.2f} Mbps ({kb_per_frame:.0f} KB/frame)"
         )
 
     def _on_vnc_disconnected(self, _reason: str):
