@@ -148,6 +148,7 @@ class NativeRFBClient:
         self._held_keys: set[int] = set()
         self._zstreams = [zlib.decompressobj() for _ in range(4)]
         self._max_fps: int = 0  # 0 = unlimited; >0 = pace FramebufferUpdateRequest to reduce iPhone CPU/heat
+        self._last_input_ts: float = 0.0
         self._stat_lock = threading.Lock()
         self._stat_frames = 0
         self._stat_bytes = 0
@@ -229,6 +230,7 @@ class NativeRFBClient:
     def send_pointer(self, button_mask: int, x: int, y: int):
         if self._stop.is_set() or self._fb_w <= 0 or self._fb_h <= 0:
             return
+        self._last_input_ts = time.perf_counter()
         x = max(0, min(x, self._fb_w - 1))
         y = max(0, min(y, self._fb_h - 1))
         self._send_q.put(struct.pack(">BBHH", 5, button_mask & 0xFF, x, y))
@@ -236,6 +238,7 @@ class NativeRFBClient:
     def send_key(self, keysym: int, down: bool):
         if self._stop.is_set():
             return
+        self._last_input_ts = time.perf_counter()
         if down:
             self._held_keys.add(keysym)
         else:
@@ -480,23 +483,23 @@ class NativeRFBClient:
                         self._stat_bytes += self._cur_frame_bytes
                         self._stat_decode_ms += dt_ms
 
-                    # Pipeline immediately when uncapped, or use 1ms-accurate deadline pacing when Max FPS is capped
+                    # Pipeline immediately when uncapped OR during active user input (zero input lag!);
+                    # otherwise pace next request from last_req_ts so RTT is not added on top of sleep.
                     cap = self._max_fps
-                    if cap <= 0:
+                    now = time.perf_counter()
+                    active_input = (now - self._last_input_ts) < 0.25
+                    if cap <= 0 or active_input:
+                        next_req_deadline = now
                         self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
                         self._on_frame()
                     else:
                         self._on_frame()
                         interval = 1.0 / cap
-                        now = time.perf_counter()
-                        next_req_deadline += interval
-                        if next_req_deadline < now - interval:
-                            # Catch up cleanly after idle/static screen without burst-flooding
-                            next_req_deadline = now
-                        wait_s = next_req_deadline - now
-                        if wait_s > 0.001:
+                        wait_s = (next_req_deadline + interval) - now
+                        if wait_s > 0.002:
                             if self._stop.wait(wait_s):
                                 break
+                        next_req_deadline = time.perf_counter()
                         self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
 
                 elif mtype == 1:  # SetColorMapEntries
