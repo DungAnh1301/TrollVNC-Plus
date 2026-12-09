@@ -2577,8 +2577,9 @@ class FakeRemoteViewer(QMainWindow):
         dev = self.current_device()
         is_usb = bool(dev and dev.get("mode") == "usb")
         dev_label = (dev.get("label") or "") if dev else ""
-        tag = "USB siêu tốc" if is_usb else (dev.get("ip", "") if dev else "")
-        short_tag = "USB OK" if is_usb else f"Wi-Fi {tag}"
+        h264_tag = " H.264" if self.viewport.is_h264_mode() else ""
+        tag = f"USB{h264_tag} siêu tốc" if is_usb else (f"Wi-Fi{h264_tag} {dev.get('ip', '')}" if dev else "")
+        short_tag = f"USB{h264_tag or ' OK'}" if is_usb else f"Wi-Fi{h264_tag} {dev.get('ip', '') if dev else ''}"
         self.setWindowTitle(f"fakeRemote — {dev_label}" if dev_label else f"fakeRemote ({tag})")
         if dev and dev.get("udid"):
             self.dev_combo.setToolTip(f"{dev_label}\nUDID: {dev.get('udid')}")
@@ -2701,7 +2702,33 @@ class FakeRemoteViewer(QMainWindow):
         self.setWindowTitle(f"fakeRemote ({tag})")
         self.status_lbl.setText(f"Đang kết nối ({tag})...")
         self.status_lbl.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 600;")
-        self.viewport.connect_to(host, vnc_p, is_usb=is_usb)
+
+        # Probe /api/ping to auto-upgrade to H.264 VideoToolbox + Dedicated Input (5911/5912) when iPhone is v2.0.0+,
+        # while seamlessly falling back to classic VNC (5901) for older .tipa devices!
+        use_h264 = False
+        input_port = 5911
+        stream_port = 5912
+        try:
+            pr = requests.get(f"{self.media_base_url()}/api/ping", timeout=0.6)
+            if pr.status_code == 200:
+                pdata = pr.json()
+                if isinstance(pdata, dict) and pdata.get("h264") is True:
+                    use_h264 = True
+                    input_port = int(pdata.get("inputPort") or 5911)
+                    stream_port = int(pdata.get("streamPort") or 5912)
+        except Exception:
+            pass
+
+        self.viewport.connect_to(
+            host,
+            vnc_p,
+            is_usb=is_usb,
+            use_h264=use_h264,
+            usb_device_id=dev.get("device_id") if is_usb else None,
+            usb_udid=dev.get("udid") if is_usb else None,
+            input_port=input_port,
+            stream_port=stream_port,
+        )
 
     def _update_capcut_btn(self):
         if not hasattr(self, "capcut_btn"):

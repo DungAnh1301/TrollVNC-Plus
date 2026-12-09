@@ -9,6 +9,8 @@ from PySide6.QtCore import Qt, QRect, QPoint, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter, QColor, qRgb
 from PySide6.QtWidgets import QWidget
 
+from h264_stream_client import H264StreamClient
+
 # RFB Encodings
 ENC_RAW = 0
 ENC_COPYRECT = 1
@@ -489,12 +491,24 @@ class NativeVNCViewport(QWidget):
         self.setAcceptDrops(True)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
 
-        self._client = NativeRFBClient(
-            on_frame_cb=self._frame_ready.emit,
-            on_resize_cb=self.fb_resized.emit,
-            on_connected_cb=self.connected_signal.emit,
-            on_disconnected_cb=self.disconnected_signal.emit,
+        self._vnc_client = NativeRFBClient(
+            on_frame_cb=self._on_vnc_frame,
+            on_resize_cb=self._on_vnc_resize,
+            on_connected_cb=self._on_vnc_conn,
+            on_disconnected_cb=self._on_vnc_disc,
         )
+        self._h264_client = (
+            H264StreamClient(
+                on_frame_cb=self._on_h264_frame,
+                on_resize_cb=self._on_h264_resize,
+                on_connected_cb=self._on_h264_conn,
+                on_disconnected_cb=self._on_h264_disc,
+            )
+            if H264StreamClient.is_available()
+            else None
+        )
+        self._is_h264_active = False
+        self._client = self._vnc_client
         self._frame_ready.connect(self._on_frame_ready)
         self._button_mask = 0
         self._dragging_files = False
@@ -502,12 +516,75 @@ class NativeVNCViewport(QWidget):
         self._has_frame = False
         self._paint_pending = False
 
-    def connect_to(self, host: str, port: int, is_usb: bool = True, **_kwargs):
+    def _on_vnc_frame(self):
+        if not self._is_h264_active:
+            self._frame_ready.emit()
+
+    def _on_vnc_resize(self, w: int, h: int):
+        if not self._is_h264_active:
+            self.fb_resized.emit(w, h)
+
+    def _on_vnc_conn(self, w: int, h: int):
+        if not self._is_h264_active:
+            self.connected_signal.emit(w, h)
+
+    def _on_vnc_disc(self, reason: str):
+        if not self._is_h264_active:
+            self.disconnected_signal.emit(reason)
+
+    def _on_h264_frame(self):
+        if self._is_h264_active:
+            self._frame_ready.emit()
+
+    def _on_h264_resize(self, w: int, h: int):
+        if self._is_h264_active:
+            self.fb_resized.emit(w, h)
+
+    def _on_h264_conn(self, w: int, h: int):
+        if self._is_h264_active:
+            self.connected_signal.emit(w, h)
+
+    def _on_h264_disc(self, reason: str):
+        if self._is_h264_active:
+            self.disconnected_signal.emit(reason)
+
+    def is_h264_mode(self) -> bool:
+        return self._is_h264_active
+
+    def connect_to(
+        self,
+        host: str,
+        port: int,
+        is_usb: bool = True,
+        use_h264: bool = False,
+        usb_device_id: int | None = None,
+        usb_udid: str | None = None,
+        input_port: int = 5911,
+        stream_port: int = 5912,
+        **_kwargs,
+    ):
         self._has_frame = False
         self._button_mask = 0
         self._placeholder_text = "Đang kết nối màn hình iPhone..."
         self.update()
-        self._client.start(host, port, is_usb=is_usb)
+        if use_h264 and self._h264_client is not None:
+            self._is_h264_active = True
+            self._vnc_client.stop()
+            self._client = self._h264_client
+            self._h264_client.start(
+                host,
+                stream_port=stream_port,
+                input_port=input_port,
+                is_usb=is_usb,
+                usb_device_id=usb_device_id,
+                usb_udid=usb_udid,
+            )
+        else:
+            self._is_h264_active = False
+            if self._h264_client is not None:
+                self._h264_client.stop()
+            self._client = self._vnc_client
+            self._vnc_client.start(host, port, is_usb=is_usb)
 
     def set_max_fps(self, max_fps: int):
         self._client.set_max_fps(max_fps)
@@ -517,7 +594,9 @@ class NativeVNCViewport(QWidget):
 
     def disconnect_vnc(self):
         self._button_mask = 0
-        self._client.stop()
+        self._vnc_client.stop()
+        if self._h264_client is not None:
+            self._h264_client.stop()
         self._has_frame = False
         self.update()
 
