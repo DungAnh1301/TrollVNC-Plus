@@ -64,6 +64,7 @@ class H264StreamClient:
 
         self._vid_thread: threading.Thread | None = None
         self._in_thread: threading.Thread | None = None
+        self._bitrate_kbps = 12000
         self._stat_frames = 0
         self._stat_bytes = 0
 
@@ -99,6 +100,11 @@ class H264StreamClient:
         painter.drawImage(target_rect, img)
         return True
 
+    def set_bitrate_kbps(self, kbps: int):
+        self._bitrate_kbps = max(1000, min(30000, int(kbps or 12000)))
+        if not self._stop.is_set():
+            self._in_q.put(struct.pack(">BI", 0x04, self._bitrate_kbps))
+
     def start(
         self,
         host: str,
@@ -107,9 +113,11 @@ class H264StreamClient:
         is_usb: bool = True,
         usb_device_id: int | None = None,
         usb_udid: str | None = None,
+        bitrate_kbps: int = 12000,
     ):
         self.stop()
         self._stop.clear()
+        self._bitrate_kbps = max(1000, min(30000, int(bitrate_kbps or 12000)))
         self._in_q = queue.Queue()
         self._held_keys.clear()
         self._stat_frames = 0
@@ -214,6 +222,8 @@ class H264StreamClient:
         try:
             sock = self._open_socket(host, input_port, is_usb, usb_device_id, usb_udid)
             self._in_sock = sock
+            # Apply configured H.264 bitrate preset immediately upon connect
+            sock.sendall(struct.pack(">BI", 0x04, self._bitrate_kbps))
             while not self._stop.is_set():
                 pkt = self._in_q.get()
                 if pkt is None:

@@ -561,6 +561,7 @@ class NativeVNCViewport(QWidget):
         usb_udid: str | None = None,
         input_port: int = 5911,
         stream_port: int = 5912,
+        bitrate_kbps: int = 12000,
         **_kwargs,
     ):
         self._has_frame = False
@@ -578,6 +579,7 @@ class NativeVNCViewport(QWidget):
                 is_usb=is_usb,
                 usb_device_id=usb_device_id,
                 usb_udid=usb_udid,
+                bitrate_kbps=bitrate_kbps,
             )
         else:
             self._is_h264_active = False
@@ -585,6 +587,10 @@ class NativeVNCViewport(QWidget):
                 self._h264_client.stop()
             self._client = self._vnc_client
             self._vnc_client.start(host, port, is_usb=is_usb)
+
+    def set_h264_bitrate(self, kbps: int):
+        if self._h264_client is not None:
+            self._h264_client.set_bitrate_kbps(kbps)
 
     def set_max_fps(self, max_fps: int):
         self._client.set_max_fps(max_fps)

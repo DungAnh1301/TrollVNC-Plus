@@ -1022,12 +1022,13 @@ class SetupDialog(QDialog):
         cfg.addWidget(self.ffmpeg_chk)
 
         r_q = QHBoxLayout()
-        r_q.addWidget(QLabel("Chất lượng màn hình USB:"))
+        r_q.addWidget(QLabel("Chất lượng hình ảnh (H.264):"))
         self.quality_combo = QComboBox()
-        self.quality_combo.addItem("Mượt & mát máy (JPEG 6 — nhẹ nhất cho iPhone)", 6)
-        self.quality_combo.addItem("Cân bằng (JPEG 7 — khuyên dùng, nét & mát máy)", 7)
-        self.quality_combo.addItem("Siêu nét (JPEG 8 — nét tối đa, iPhone ấm hơn)", 8)
-        q_idx = self.quality_combo.findData(parent.usb_jpeg_quality)
+        self.quality_combo.addItem("SD — Siêu nhẹ (3 Mbps · Wi-Fi yếu / nhiều máy)", 3000)
+        self.quality_combo.addItem("HD — Mượt gọn (6 Mbps · Wi-Fi 5 GHz)", 6000)
+        self.quality_combo.addItem("Full HD — Sắc nét (12 Mbps · Khuyên dùng)", 12000)
+        self.quality_combo.addItem("Ultra HD — Siêu nét (20 Mbps · Chuyên USB)", 20000)
+        q_idx = self.quality_combo.findData(parent.h264_bitrate_kbps)
         if q_idx >= 0:
             self.quality_combo.setCurrentIndex(q_idx)
         r_q.addWidget(self.quality_combo, 1)
@@ -1211,11 +1212,11 @@ class SetupDialog(QDialog):
             self.capcut_scan_lbl.hide()
 
     def _save_settings(self):
-        old_quality = self.viewer.usb_jpeg_quality
         self.viewer.upload_target = self.target_combo.currentData()
         self.viewer.upload_album = self.album_combo.currentText().strip()
         self.viewer.auto_convert_video = self.ffmpeg_chk.isChecked()
-        self.viewer.usb_jpeg_quality = int(self.quality_combo.currentData() or 7)
+        self.viewer.h264_bitrate_kbps = int(self.quality_combo.currentData() or 12000)
+        self.viewer.viewport.set_h264_bitrate(self.viewer.h264_bitrate_kbps)
         self.viewer.max_fps = int(self.fps_combo.currentData() or 0)
         self.viewer.viewport.set_max_fps(self.viewer.max_fps)
         self.viewer.vnc_port = int(self.vnc_port_edit.text().strip() or "5901")
@@ -1230,11 +1231,9 @@ class SetupDialog(QDialog):
         self.viewer._save_config()
         self.viewer.add_log(
             f"[Setup] Đích={self.viewer.upload_target} | Album='{self.viewer.upload_album}' | "
-            f"JPEG=Q{self.viewer.usb_jpeg_quality} | "
+            f"H264={self.viewer.h264_bitrate_kbps // 1000}Mbps | "
             f"CapCut={'BẬT' if self.viewer.capcut_auto_send else 'TẮT'} ({self.viewer.capcut_watch_dir})"
         )
-        if self.viewer.usb_jpeg_quality != old_quality and self.viewer.viewport.is_connected():
-            QTimer.singleShot(50, self.viewer.reload_connection)
         self.accept()
 
     def _load_photos(self):
@@ -1448,6 +1447,7 @@ class FakeRemoteViewer(QMainWindow):
         self.vnc_port = 5901
         self.media_port = 5910
         self.usb_jpeg_quality = 7
+        self.h264_bitrate_kbps = 12000
         self.max_fps = 0
         self.upload_target = "auto"
         self.upload_album = "PC Transfers"
@@ -1574,6 +1574,9 @@ class FakeRemoteViewer(QMainWindow):
             uq = int(data.get("usb_jpeg_quality", self.usb_jpeg_quality) or 7)
             if uq in (6, 7, 8):
                 self.usb_jpeg_quality = uq
+            hb = int(data.get("h264_bitrate_kbps", self.h264_bitrate_kbps) or 12000)
+            if hb in (3000, 6000, 12000, 20000):
+                self.h264_bitrate_kbps = hb
             mf = int(data.get("max_fps", self.max_fps) or 0)
             if mf in (0, 15, 24, 30, 45, 60):
                 self.max_fps = mf
@@ -1608,6 +1611,7 @@ class FakeRemoteViewer(QMainWindow):
             "vnc_port": self.vnc_port,
             "media_port": self.media_port,
             "usb_jpeg_quality": self.usb_jpeg_quality,
+            "h264_bitrate_kbps": self.h264_bitrate_kbps,
             "max_fps": self.max_fps,
             "capcut_auto_send": self.capcut_auto_send,
             "capcut_watch_dir": self.capcut_watch_dir,
@@ -2728,6 +2732,7 @@ class FakeRemoteViewer(QMainWindow):
             usb_udid=dev.get("udid") if is_usb else None,
             input_port=input_port,
             stream_port=stream_port,
+            bitrate_kbps=self.h264_bitrate_kbps,
         )
 
     def _update_capcut_btn(self):

@@ -42,6 +42,7 @@ static VTCompressionSessionRef gVTSession = NULL;
 static int gVTEncWidth = 0;
 static int gVTEncHeight = 0;
 static int64_t gVTFrameIndex = 0;
+static std::atomic<int> gVTBitrateBps(12000000); // Default 12 Mbps (Full HD — crisp text & smooth 60fps)
 
 static void configureClientSocket(int fd, int sndBufBytes, int timeoutSec) {
     int yes = 1;
@@ -274,16 +275,23 @@ static BOOL ensureVTSession(int width, int height) {
 
     VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+    VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel);
 
-    int bitRate = 5000000; // 5 Mbps crisp 60fps H.264
+    float quality = 0.85f;
+    CFNumberRef qRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &quality);
+    if (qRef) {
+        VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_Quality, qRef);
+        CFRelease(qRef);
+    }
+
+    int bitRate = gVTBitrateBps.load(std::memory_order_relaxed);
     CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bitRate);
     if (brRef) {
         VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
         CFRelease(brRef);
     }
 
-    int maxKeyInterval = 60;
+    int maxKeyInterval = 120;
     CFNumberRef kiRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &maxKeyInterval);
     if (kiRef) {
         VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_MaxKeyFrameInterval, kiRef);
@@ -301,8 +309,34 @@ static BOOL ensureVTSession(int width, int height) {
     gVTEncWidth = encW;
     gVTEncHeight = encH;
     gForceKeyframe.store(true, std::memory_order_relaxed);
-    TVLog(@"FastStream: H.264 VideoToolbox ready (%dx%d @ 5Mbps, 0 B-frames)", encW, encH);
+    TVLog(@"FastStream: H.264 High Profile ready (%dx%d @ %d kbps, Q=0.85, 0 B-frames)", encW, encH, bitRate / 1000);
     return YES;
+}
+
+static void applyLiveBitrateKbps(int kbps) {
+    if (kbps < 1000)
+        kbps = 1000;
+    if (kbps > 30000)
+        kbps = 30000;
+    int bps = kbps * 1000;
+    gVTBitrateBps.store(bps, std::memory_order_relaxed);
+    if (!gEncodeQueue)
+        return;
+    dispatch_async(gEncodeQueue, ^{
+        if (gVTSession) {
+            int br = bps;
+            CFNumberRef brRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &br);
+            if (brRef) {
+                VTSessionSetProperty(gVTSession, kVTCompressionPropertyKey_AverageBitRate, brRef);
+                CFRelease(brRef);
+            }
+            gForceKeyframe.store(true, std::memory_order_relaxed);
+            TVLog(@"FastStream: live bitrate updated to %d kbps", kbps);
+        }
+    });
+    if (gForceFrameCb) {
+        dispatch_async(dispatch_get_main_queue(), gForceFrameCb);
+    }
 }
 
 void tvFastStreamEncodePixelBuffer(CVPixelBufferRef pixelBuffer, int rotQ) {
@@ -386,6 +420,13 @@ static void handleInputClient(int cfd) {
         } else if (op == 0x03) {
             // Request immediate H.264 IDR keyframe
             tvFastStreamRequestKeyframe();
+        } else if (op == 0x04) {
+            // Live H.264 Bitrate update: [kbps(4 BE)]
+            uint8_t b[4];
+            if (!recvExactFD(cfd, b, sizeof(b)))
+                break;
+            uint32_t kbps = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+            applyLiveBitrateKbps((int)kbps);
         } else {
             break;
         }
