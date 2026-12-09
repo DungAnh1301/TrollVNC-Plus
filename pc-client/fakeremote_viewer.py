@@ -2138,10 +2138,15 @@ class FakeRemoteViewer(QMainWindow):
         self._push_clipboard_async(text, gen)
 
     def _sync_pc_clipboard_on_interact(self):
-        """When user focuses or clicks into iPhone screen, push any unconfirmed PC clipboard text immediately."""
+        """Fast-path check on window focus/click: skip OpenClipboard completely if sequence unchanged & already confirmed."""
         if self._suppress_pc_clip_event or self._closing:
             return
-        self._last_win_clip_seq = int(user32.GetClipboardSequenceNumber() or 0)
+        seq = int(user32.GetClipboardSequenceNumber() or 0)
+        with self._clip_lock:
+            already_synced = bool(self._last_pushed_clip) and seq == self._last_win_clip_seq
+        if already_synced:
+            return
+        self._last_win_clip_seq = seq
         text = self._read_pc_clipboard_text()
         if not text:
             return

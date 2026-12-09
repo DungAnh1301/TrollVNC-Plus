@@ -755,13 +755,13 @@ class NativeVNCViewport(QWidget):
         return mask
 
     def mousePressEvent(self, event):
-        if self._interact_sync_handler:
-            self._interact_sync_handler()
         self.setFocus(Qt.MouseFocusReason)
         self._button_mask = self._qt_buttons_to_mask(event.buttons())
         x, y = self._widget_to_fb(event.position().toPoint())
         self._client.send_pointer(self._button_mask, x, y)
         event.accept()
+        if self._interact_sync_handler:
+            QTimer.singleShot(0, self._interact_sync_handler)
 
     def mouseReleaseEvent(self, event):
         self._button_mask = self._qt_buttons_to_mask(event.buttons())
@@ -771,11 +771,8 @@ class NativeVNCViewport(QWidget):
 
     def mouseMoveEvent(self, event):
         if self._button_mask != 0:
-            now = time.monotonic()
-            if now - self._last_move_ts >= 0.008:  # cap drag stream to ~120Hz (smooth touch, zero HID queue backlog)
-                self._last_move_ts = now
-                x, y = self._widget_to_fb(event.position().toPoint())
-                self._client.send_pointer(self._button_mask, x, y)
+            x, y = self._widget_to_fb(event.position().toPoint())
+            self._client.send_pointer(self._button_mask, x, y)
         event.accept()
 
     def wheelEvent(self, event):
