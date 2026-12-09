@@ -110,6 +110,14 @@ kernel32.GlobalLock.argtypes = [wt.HANDLE]
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = [wt.HANDLE]
 kernel32.GlobalUnlock.restype = wt.BOOL
+try:
+    winmm = ctypes.windll.winmm
+    winmm.timeBeginPeriod.argtypes = [wt.UINT]
+    winmm.timeBeginPeriod.restype = wt.UINT
+    winmm.timeEndPeriod.argtypes = [wt.UINT]
+    winmm.timeEndPeriod.restype = wt.UINT
+except Exception:
+    winmm = None
 GWL_STYLE = -16
 GWL_EXSTYLE = -20
 WS_CAPTION = 0x00C00000
@@ -1488,6 +1496,13 @@ class FakeRemoteViewer(QMainWindow):
         self._saved_vp_h = 0
         self._saved_win_pos: tuple[int, int] | None = None
 
+        self._hi_res_timer = False
+        if winmm is not None:
+            try:
+                if winmm.timeBeginPeriod(1) == 0:
+                    self._hi_res_timer = True
+            except Exception:
+                pass
         self._load_config()
         self._apply_style()
         self._build_ui()
@@ -2978,6 +2993,12 @@ class FakeRemoteViewer(QMainWindow):
         if self._syslog_dialog is not None:
             self._syslog_dialog.close()
         self._clear_usb_forwarders()
+        if getattr(self, "_hi_res_timer", False) and winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+            self._hi_res_timer = False
         super().closeEvent(event)
 
 
