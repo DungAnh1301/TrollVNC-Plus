@@ -796,15 +796,31 @@ class ScanDevicesWorker(QThread):
                         }
                     )
 
-        # 2. Wi-Fi / LAN devices
+        # 2. Wi-Fi / LAN devices (2-pass: ARP-known IPs first with 1.1s timeout so sleeping iPhones never drop, then gentle /24 sweep)
         if self.mode in ("wifi", "all"):
             prefix = self._get_local_prefix()
             self.log_signal.emit(f"[Quét LAN] Đang tìm iPhone trong dải {prefix}.1-254...")
 
+            def _arp_ips(pfx: str) -> list[str]:
+                ips: list[str] = []
+                try:
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    out = subprocess.check_output(
+                        ["arp", "-a"], text=True, errors="replace", timeout=2.0, creationflags=creationflags
+                    )
+                    for m in re.finditer(rf"\b({re.escape(pfx)}\.(\d{{1,3}}))\b", out):
+                        ip_s = m.group(1)
+                        oct4 = int(m.group(2))
+                        if 1 <= oct4 <= 254 and ip_s not in ips:
+                            ips.append(ip_s)
+                except Exception:
+                    pass
+                return ips
+
             def probe(args):
-                ip, port = args
+                ip, port, t_out = args
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(0.35)
+                sock.settimeout(t_out)
                 try:
                     if sock.connect_ex((ip, port)) == 0:
                         return (ip, port)
@@ -812,10 +828,33 @@ class ScanDevicesWorker(QThread):
                     sock.close()
                 return None
 
-            targets = [(f"{prefix}.{i}", p) for i in range(1, 255) for p in (self.vnc_port, self.media_port)]
+            arp_list = _arp_ips(prefix)
+            arp_set = set(arp_list)
             by_ip: dict[str, dict] = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=128) as ex:
-                for res in ex.map(probe, targets):
+
+            # Pass 1: ARP-cached LAN hosts (small burst, 1.1s timeout -> wakes iOS Wi-Fi DTIM power-save reliably)
+            if arp_list:
+                p1_targets = [(ip, p, 1.1) for ip in arp_list for p in (self.vnc_port, self.media_port)]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+                    for res in ex.map(probe, p1_targets):
+                        if not res:
+                            continue
+                        ip, port = res
+                        info = by_ip.setdefault(ip, {"ip": ip, "vnc": False, "media": False})
+                        if port == self.vnc_port:
+                            info["vnc"] = True
+                        if port == self.media_port:
+                            info["media"] = True
+
+            # Pass 2: Remaining /24 hosts not in ARP (gentle 48-worker sweep to avoid router SYN-flood drop)
+            p2_targets = [
+                (f"{prefix}.{i}", p, 0.55)
+                for i in range(1, 255)
+                if f"{prefix}.{i}" not in arp_set
+                for p in (self.vnc_port, self.media_port)
+            ]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=48) as ex:
+                for res in ex.map(probe, p2_targets):
                     if not res:
                         continue
                     ip, port = res
