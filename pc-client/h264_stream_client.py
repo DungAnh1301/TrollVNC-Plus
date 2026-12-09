@@ -2,6 +2,7 @@ import queue
 import socket
 import struct
 import threading
+import time
 
 from PySide6.QtCore import QRect
 from PySide6.QtGui import QImage, QPainter, QTransform
