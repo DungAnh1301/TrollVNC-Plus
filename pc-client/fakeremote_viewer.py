@@ -1494,6 +1494,7 @@ class FakeRemoteViewer(QMainWindow):
         self._force_reconnect_on_scan = False
         self._closing = False
         self._saved_vp_h = 0
+        self._saved_win_size: tuple[int, int] | None = None
         self._saved_win_pos: tuple[int, int] | None = None
 
         self._hi_res_timer = False
@@ -1508,7 +1509,11 @@ class FakeRemoteViewer(QMainWindow):
         self._build_ui()
 
         # Restore previously saved window size & position (if valid on current monitors)
-        if self._saved_vp_h > 0:
+        self.setMinimumSize(260, 360)
+        if self._saved_win_size is not None:
+            sw, sh = self._saved_win_size
+            self.resize(max(sw, 260), max(sh, 360))
+        elif self._saved_vp_h > 0:
             self._snap_window_to_aspect(self._saved_vp_h)
         if self._saved_win_pos is not None:
             sx, sy = self._saved_win_pos
@@ -1592,6 +1597,10 @@ class FakeRemoteViewer(QMainWindow):
             svh = int(data.get("saved_vp_h", 0) or 0)
             if svh > 0:
                 self._saved_vp_h = svh
+            sw = int(data.get("win_w", 0) or 0)
+            sh = int(data.get("win_h", 0) or 0)
+            if sw >= 260 and sh >= 360:
+                self._saved_win_size = (sw, sh)
             if "win_x" in data and "win_y" in data:
                 self._saved_win_pos = (int(data["win_x"]), int(data["win_y"]))
             if "hotkey_qr" in data:
@@ -1623,6 +1632,8 @@ class FakeRemoteViewer(QMainWindow):
             "hotkey_capcut": self.hotkey_capcut,
             "hotkey_shot": self.hotkey_shot,
         }
+        if self._saved_win_size is not None:
+            data["win_w"], data["win_h"] = self._saved_win_size
         if self._saved_win_pos is not None:
             data["win_x"], data["win_y"] = self._saved_win_pos
         try:
@@ -1672,9 +1683,10 @@ class FakeRemoteViewer(QMainWindow):
     def _remember_window_geometry(self):
         if self.isMinimized() or self.isMaximized() or self.isFullScreen():
             return
-        vp_h = self.viewport.height()
-        if vp_h >= 200:
-            self._saved_vp_h = vp_h
+        w, h = self.width(), self.height()
+        if w >= 260 and h >= 360:
+            self._saved_win_size = (w, h)
+            self._saved_vp_h = max(self.viewport.height(), 200)
             self._saved_win_pos = (self.x(), self.y())
             self._save_config()
 
@@ -2014,48 +2026,7 @@ class FakeRemoteViewer(QMainWindow):
     def nativeEvent(self, eventType, message):
         if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             msg = wt.MSG.from_address(int(message))
-            if msg.message == WM_SIZING and self._phone_aspect > 0:
-                rect = wt.RECT.from_address(msg.lParam)
-                edge = msg.wParam
-                dpr = self.devicePixelRatioF() or 1.0
-                extra_w, extra_h = self._frame_extra_size_phys()
-                aspect = self._phone_aspect
-                min_w_log, min_h_log = self._min_viewport_size()
-                min_w = int(round(min_w_log * dpr))
-                min_h = int(round(min_h_log * dpr))
-
-                cur_vp_w = max((rect.right - rect.left) - extra_w, min_w)
-                cur_vp_h = max((rect.bottom - rect.top) - extra_h, min_h)
-
-                if edge in (WMSZ_LEFT, WMSZ_RIGHT):
-                    new_vp_h = max(int(round(cur_vp_w / aspect)), min_h)
-                    new_vp_w = max(int(round(new_vp_h * aspect)), min_w)
-                    if edge == WMSZ_LEFT:
-                        rect.left = rect.right - (new_vp_w + extra_w)
-                    else:
-                        rect.right = rect.left + new_vp_w + extra_w
-                    rect.bottom = rect.top + new_vp_h + extra_h
-                elif edge in (WMSZ_TOP, WMSZ_BOTTOM):
-                    new_vp_w = max(int(round(cur_vp_h * aspect)), min_w)
-                    new_vp_h = max(int(round(new_vp_w / aspect)), min_h)
-                    if edge == WMSZ_TOP:
-                        rect.top = rect.bottom - (new_vp_h + extra_h)
-                    else:
-                        rect.bottom = rect.top + new_vp_h + extra_h
-                    rect.right = rect.left + new_vp_w + extra_w
-                else:
-                    new_vp_w = max(int(round(cur_vp_h * aspect)), min_w)
-                    new_vp_h = max(int(round(new_vp_w / aspect)), min_h)
-                    if edge in (WMSZ_TOPLEFT, WMSZ_BOTTOMLEFT):
-                        rect.left = rect.right - (new_vp_w + extra_w)
-                    else:
-                        rect.right = rect.left + new_vp_w + extra_w
-                    if edge in (WMSZ_TOPLEFT, WMSZ_TOPRIGHT):
-                        rect.top = rect.bottom - (new_vp_h + extra_h)
-                    else:
-                        rect.bottom = rect.top + new_vp_h + extra_h
-                return True, 1
-            elif msg.message == WM_HOTKEY:
+            if msg.message == WM_HOTKEY:
                 self.viewport.release_modifiers()
                 hk_id = int(msg.wParam)
                 if hk_id == HOTKEY_ID_QR:
@@ -2067,16 +2038,9 @@ class FakeRemoteViewer(QMainWindow):
                 elif hk_id == HOTKEY_ID_SHOT:
                     QTimer.singleShot(0, self.capture_iphone_screen_to_clipboard)
                     return True, 1
-            elif msg.message == WM_EXITSIZEMOVE and self._phone_aspect > 0:
+            elif msg.message == WM_EXITSIZEMOVE:
                 if not self.isMinimized() and not self.isMaximized() and not self.isFullScreen():
-                    vp_w = self.viewport.width()
-                    vp_h = self.viewport.height()
-                    if vp_w > 0 and vp_h > 0:
-                        ideal_h = int(round(vp_w / self._phone_aspect))
-                        if abs(vp_h - ideal_h) > 1:
-                            QTimer.singleShot(0, lambda h=ideal_h: (self._snap_window_to_aspect(h), self._remember_window_geometry()))
-                        else:
-                            QTimer.singleShot(0, self._remember_window_geometry)
+                    QTimer.singleShot(0, self._remember_window_geometry)
         return super().nativeEvent(eventType, message)
 
     def resizeEvent(self, event):
@@ -2573,9 +2537,11 @@ class FakeRemoteViewer(QMainWindow):
             ratio = w / h
             if 0.3 < ratio < 3.0:
                 self._phone_aspect = ratio
-                _, min_h = self._min_viewport_size()
-                target_h = max(self._saved_vp_h, min_h) if self._saved_vp_h > 0 else min_h
-                self._snap_window_to_aspect(target_h)
+                # Only auto-snap on very first launch before the user has saved their preferred window size
+                if self._saved_win_size is None:
+                    _, min_h = self._min_viewport_size()
+                    target_h = max(self._saved_vp_h, min_h) if self._saved_vp_h > 0 else min_h
+                    self._snap_window_to_aspect(target_h)
 
     def _on_vnc_connected(self, w: int, h: int):
         if w > 0 and h > 0:
