@@ -2578,6 +2578,8 @@ class FakeRemoteViewer(QMainWindow):
                 self._snap_window_to_aspect(target_h)
 
     def _on_vnc_connected(self, w: int, h: int):
+        if w > 0 and h > 0:
+            self._on_vnc_fb_resized(w, h)
         dev = self.current_device()
         is_usb = bool(dev and dev.get("mode") == "usb")
         dev_label = (dev.get("label") or "") if dev else ""

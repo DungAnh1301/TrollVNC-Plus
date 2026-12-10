@@ -160,7 +160,11 @@ class H264StreamClient:
                     pass
 
     def send_pointer(self, button_mask: int, x: int, y: int):
-        if self._stop.is_set() or self._fb_w <= 0 or self._fb_h <= 0:
+        if self._stop.is_set():
+            return
+        if self._fb_w <= 0 or self._fb_h <= 0:
+            # Allow waking a sleeping/locked iPhone screen (e.g. Right-Click = Home) before frame 1 arrives
+            self._in_q.put(struct.pack(">BBHHHH", 0x01, button_mask & 0xFF, 0, 0, 1, 1))
             return
         x = max(0, min(x, self._fb_w - 1))
         y = max(0, min(y, self._fb_h - 1))
@@ -269,6 +273,20 @@ class H264StreamClient:
             announced_connected = False
             got_keyframe = False
 
+            # Announce connected immediately so UI unlocks and accepts Right-Click (Home) even if iPhone screen is asleep
+            announced_connected = True
+            self._on_connected(0, 0)
+
+            # Auto-wake: if iPhone screen is off and emits no H.264 frame within 0.6s, tap Home once via port 5911
+            def _auto_wake_if_asleep():
+                time.sleep(0.6)
+                if not self._stop.is_set() and self._fb_w <= 0:
+                    self._in_q.put(struct.pack(">BBHHHH", 0x01, 4, 0, 0, 1, 1))
+                    time.sleep(0.06)
+                    self._in_q.put(struct.pack(">BBHHHH", 0x01, 0, 0, 0, 1, 1))
+
+            threading.Thread(target=_auto_wake_if_asleep, daemon=True).start()
+
             while not self._stop.is_set():
                 hdr = _recv_exact_stream(rfile, 13)
                 t_start = time.perf_counter()
@@ -305,7 +323,7 @@ class H264StreamClient:
                     if not announced_connected:
                         announced_connected = True
                         self._on_connected(dw, dh)
-                    elif size_changed:
+                    if size_changed:
                         self._on_resize(dw, dh)
                     self._stat_ms += (time.perf_counter() - t_start) * 1000.0
                     self._stat_frames += 1
