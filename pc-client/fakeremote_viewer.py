@@ -1935,7 +1935,7 @@ class FakeRemoteViewer(QMainWindow):
         st_div.setStyleSheet("background-color: #1e293b; border: none;")
         st.addWidget(st_div)
 
-        self.rrs_lbl = QLabel("RRS: —")
+        self.rrs_lbl = QLabel("—")
         self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
         self.rrs_lbl.setMinimumWidth(0)
         self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -2609,7 +2609,7 @@ class FakeRemoteViewer(QMainWindow):
         self.status_lbl.setText("Mất kết nối — đang nối lại...")
         self.status_lbl.setToolTip("Mất kết nối — đang chờ tự nối lại...")
         self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
-        self._apply_rrs_label("RRS: —", "#64748b", "Chưa kết nối iPhone")
+        self._apply_rrs_label("—", "#64748b", "Chưa kết nối iPhone")
 
     def _apply_rrs_label(self, text: str, color: str, tooltip: str):
         if not hasattr(self, "rrs_lbl"):
@@ -2642,12 +2642,12 @@ class FakeRemoteViewer(QMainWindow):
                             self._last_pushed_clip = ""
                     if disp:
                         tip = f"Đang chạy RRS: {rrs_name} ({rrs_id})" if (rrs_name and rrs_id) else f"Đang chạy RRS: {disp}"
-                        self.rrs_updated.emit(f"🟢 RRS: {disp}", "#34d399", tip)
+                        self.rrs_updated.emit(f"🟢 {disp}", "#34d399", tip)
                     else:
-                        self.rrs_updated.emit("⚪ RRS: Máy mới", "#94a3b8", "Đang chạy máy mới (chưa restore RRS)")
+                        self.rrs_updated.emit("⚪ Máy mới", "#94a3b8", "Đang chạy máy mới (chưa restore RRS)")
                 elif r.status_code == 404:
                     self.rrs_updated.emit(
-                        "⚪ RRS: Cần update iPhone",
+                        "⚪ Cần update iPhone",
                         "#f59e0b",
                         "Cài bản fakeRemote.tipa mới trên iPhone để tự động hiện tên RRS đang chạy",
                     )
