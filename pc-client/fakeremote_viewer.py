@@ -1830,8 +1830,14 @@ class FakeRemoteViewer(QMainWindow):
         self.scan_btn.setFixedSize(28, 26)
         self.scan_btn.setStyleSheet(_tb_btn_css)
         self.scan_btn.setFocusPolicy(Qt.NoFocus)
-        self.scan_btn.setToolTip("Kết nối lại / Quét lại thiết bị")
+        self.scan_btn.setToolTip(
+            "Kết nối lại / Quét lại thiết bị\n"
+            "• Nếu đang mất kết nối (qua USB): tự bật lại app fakeRemote trên iPhone rồi nối lại\n"
+            "• Chuột phải: Ép bật lại app fakeRemote trên iPhone qua USB"
+        )
         self.scan_btn.clicked.connect(self.reload_connection)
+        self.scan_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.scan_btn.customContextMenuRequested.connect(lambda _pos: self.reload_connection(force_launch_app=True))
         tb.addWidget(self.scan_btn)
 
         self.qr_btn = QToolButton()
@@ -2396,11 +2402,93 @@ class FakeRemoteViewer(QMainWindow):
         self._clear_usb_forwarders()
         self.scan_devices()
 
-    def reload_connection(self):
-        """Cleanly reconnect the single-process native VNC socket & USB tunnels."""
+    def _launch_fakeremote_app_usb(self, udid: str | None = None) -> tuple[bool, str]:
+        """Launch fakeRemote (com.fakeremote.app) on iPhone via USB DVT so its background daemon restarts."""
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        base_args = ["--udid", udid] if udid else []
+        bundles = ("com.fakeremote.app", "com.82flex.trollvnc")
+
+        def _try_launch() -> tuple[bool, str]:
+            last_err = ""
+            for bid in bundles:
+                cmd = ["pymobiledevice3", "developer", "dvt", "launch", bid, *base_args]
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=8, creationflags=creationflags)
+                    out = (r.stdout or "") + "\n" + (r.stderr or "")
+                    if r.returncode == 0 and "pid" in out.lower():
+                        return True, bid
+                    last_err = out.strip()
+                except FileNotFoundError:
+                    return False, "NO_PMD3"
+                except Exception as e:
+                    last_err = str(e)
+            return False, last_err
+
+        ok, msg = _try_launch()
+        if ok or msg == "NO_PMD3":
+            return ok, msg
+
+        # If DeveloperDiskImage wasn't mounted yet (e.g. after reboot), auto-mount once and retry
+        if any(k in msg.lower() for k in ("developer", "mount", "invalidservice", "invalid_service")):
+            try:
+                subprocess.run(
+                    ["pymobiledevice3", "mounter", "auto-mount", *base_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    creationflags=creationflags,
+                )
+                return _try_launch()
+            except Exception:
+                pass
+        return False, msg
+
+    def reload_connection(self, force_launch_app: bool = False):
+        """Cleanly reconnect; if disconnected (or right-clicked), wake fakeRemote app on iPhone over USB first."""
+        was_connected = self.viewport.is_connected()
+        dev = self._locked_device or self.current_device()
+        udid = (dev.get("udid") or None) if (dev and dev.get("mode") == "usb") else None
+
+        # Check if we should wake/relaunch fakeRemote on iPhone over USB
+        need_wake = force_launch_app or (not was_connected)
+        if not need_wake and dev and dev.get("mode") == "usb" and dev.get("device_id"):
+            # Even if viewport thinks it's connected, check if port 5910 is dead
+            try:
+                _ps = usbmux_connect_device(int(dev["device_id"]), self.media_port, timeout=0.5)
+                if _ps is None:
+                    need_wake = True
+                else:
+                    _ps.close()
+            except Exception:
+                need_wake = True
+
         self.viewport.disconnect_vnc()
         self._clear_usb_forwarders()
         self._force_reconnect_on_scan = True
+
+        if need_wake:
+            # Verify there is at least one USB device attached before attempting DVT launch
+            usb_devs = []
+            try:
+                usb_devs = usbmux_list_usb_devices()
+            except Exception:
+                usb_devs = []
+            if usb_devs:
+                if not udid:
+                    udid = usb_devs[0].get("udid")
+                self.scan_btn.setEnabled(False)
+                self.status_lbl.setText("Đang bật lại app fakeRemote trên iPhone...")
+                self.status_lbl.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 600;")
+
+                def _wake_bg():
+                    ok, _info = self._launch_fakeremote_app_usb(udid)
+                    if ok:
+                        time.sleep(1.8)
+                    QTimer.singleShot(0, self.scan_devices)
+
+                threading.Thread(target=_wake_bg, daemon=True).start()
+                return
+
         self.scan_devices()
 
     def scan_devices(self):
