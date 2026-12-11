@@ -385,7 +385,7 @@ static void tvRefreshVpnGeoIPIfNeeded(BOOL force, NSString *vpnIfIP) {
     });
 }
 
-static void handleGetRRS(int fd, NSString *query) {
+static void handleGetRRS(int fd, NSDictionary<NSString *, NSString *> *query) {
     NSString *plistPath = @"/private/var/mobile/Library/Preferences/com.ienthach.XoaInfoConfig.plist";
     NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:plistPath];
     NSString *lastRRS = @"";
@@ -410,7 +410,7 @@ static void handleGetRRS(int fd, NSString *query) {
     NSString *display = noteName.length > 0 ? noteName : (lastRRS.length > 0 ? lastRRS : @"");
 
     NSString *vpnIfIP = tvCurrentVPNInterfaceIP();
-    BOOL forceVpn = (query.length > 0 && [query containsString:@"refresh_vpn=1"]);
+    BOOL forceVpn = [query[@"refresh_vpn"] isEqualToString:@"1"];
     tvRefreshVpnGeoIPIfNeeded(forceVpn, vpnIfIP);
 
     sendJSONResponse(fd, 200, @"OK", @{
