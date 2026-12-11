@@ -1901,60 +1901,67 @@ class FakeRemoteViewer(QMainWindow):
 
         root.addWidget(self.tb_widget)
 
-        # --- Slim Single-Row Status Strip (22px): ● + FPS·ms | 🛡️ VPN | 🟢 RRS ---
+        # --- Equal 3-Part Status Strip (22px): [1/3 Stats / Upload %] | [1/3 VPN] | [1/3 RRS] ---
         self.st_widget = QWidget()
         self.st_widget.setFixedHeight(22)
         self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
         st = QHBoxLayout(self.st_widget)
         st.setContentsMargins(6, 2, 6, 2)
-        st.setSpacing(5)
+        st.setSpacing(6)
 
+        # Part 1 (1/3): Connection dot + FPS·ms·Mbps (swaps to full-column Progress % while uploading)
         left_st = QWidget()
         left_st.setStyleSheet("background: transparent; border: none;")
+        left_st.setMinimumWidth(0)
+        left_st.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         left_lay = QHBoxLayout(left_st)
         left_lay.setContentsMargins(0, 0, 0, 0)
-        left_lay.setSpacing(0)
+        left_lay.setSpacing(4)
 
         self.status_lbl = QLabel("●")
         self.status_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
         self.status_lbl.setToolTip("Đang tìm iPhone...")
         left_lay.addWidget(self.status_lbl)
 
+        self.fps_lbl = QLabel("— FPS")
+        self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+        self.fps_lbl.setMinimumWidth(0)
+        self.fps_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.fps_lbl.setToolTip("Tốc độ khung hình, độ trễ & lưu lượng thực tế")
+        left_lay.addWidget(self.fps_lbl, 1)
+
         self.progress = QProgressBar()
         self.progress.setFixedHeight(15)
-        self.progress.setMinimumWidth(70)
-        self.progress.setFormat("Gửi %p%")
+        self.progress.setMinimumWidth(0)
+        self.progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.progress.setFormat("Đang gửi... %p%")
         self.progress.setValue(0)
         self.progress.hide()
-        left_lay.addWidget(self.progress)
+        left_lay.addWidget(self.progress, 1)
 
-        st.addWidget(left_st)
-
-        self.fps_lbl = QLabel("—")
-        self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
-        self.fps_lbl.setToolTip("Tốc độ khung hình & độ trễ thực tế")
-        st.addWidget(self.fps_lbl)
+        st.addWidget(left_st, 1)
 
         self.vpn_div = QFrame()
         self.vpn_div.setFrameShape(QFrame.VLine)
         self.vpn_div.setFixedWidth(1)
         self.vpn_div.setStyleSheet("background-color: #1e293b; border: none;")
-        self.vpn_div.hide()
         st.addWidget(self.vpn_div)
 
+        # Part 2 (1/3): Live VPN Country + City (always visible, clickable to refresh IP)
         self.vpn_btn = QPushButton("🛡️ —")
         self.vpn_btn.setFocusPolicy(Qt.NoFocus)
         self.vpn_btn.setCursor(Qt.PointingHandCursor)
-        self.vpn_btn.setFixedHeight(17)
+        self.vpn_btn.setFixedHeight(18)
+        self.vpn_btn.setMinimumWidth(0)
+        self.vpn_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.vpn_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #38bdf8; border: none; "
-            "padding: 0px 2px; font-size: 11px; font-weight: 700; }"
-            "QPushButton:hover { color: #7dd3fc; }"
+            "QPushButton { background: transparent; color: #64748b; border: none; "
+            "padding: 0px 2px; font-size: 11px; font-weight: 700; text-align: center; }"
+            "QPushButton:hover { color: #e2e8f0; }"
         )
         self.vpn_btn.setToolTip("Vị trí VPN trên iPhone — Bấm để Check IP lại ngay")
         self.vpn_btn.clicked.connect(lambda: self._poll_active_rrs(force_vpn=True))
-        self.vpn_btn.hide()
-        st.addWidget(self.vpn_btn)
+        st.addWidget(self.vpn_btn, 1)
 
         st_div = QFrame()
         st_div.setFrameShape(QFrame.VLine)
@@ -1962,6 +1969,7 @@ class FakeRemoteViewer(QMainWindow):
         st_div.setStyleSheet("background-color: #1e293b; border: none;")
         st.addWidget(st_div)
 
+        # Part 3 (1/3): Active RRS Name
         self.rrs_lbl = QLabel("—")
         self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
         self.rrs_lbl.setMinimumWidth(0)
@@ -2699,9 +2707,9 @@ class FakeRemoteViewer(QMainWindow):
         avg_ms = dec_ms / frames
         color = "#3fb950" if frames >= 24 else ("#38bdf8" if frames >= 12 else "#94a3b8")
         if nbytes > 0:
-            self.fps_lbl.setText(f"{frames}FPS·{avg_ms:.0f}ms")
+            self.fps_lbl.setText(f"{frames} FPS · {avg_ms:.0f}ms · {mbps:.1f}M")
         else:
-            self.fps_lbl.setText(f"{frames}FPS")
+            self.fps_lbl.setText(f"{frames} FPS")
         self.fps_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 700;")
         self.fps_lbl.setToolTip(
             f"Tốc độ khung hình: {frames} FPS | Chế độ: {preset_txt}\n"
@@ -2749,20 +2757,21 @@ class FakeRemoteViewer(QMainWindow):
         if not hasattr(self, "vpn_btn"):
             return
         if not visible or not text:
-            self.vpn_btn.hide()
-            if hasattr(self, "vpn_div"):
-                self.vpn_div.hide()
+            self.vpn_btn.setText("🛡️ —")
+            self.vpn_btn.setToolTip(tooltip or "Cập nhật fakeRemote v2.0.4 trên iPhone để hiện vị trí VPN")
+            self.vpn_btn.setStyleSheet(
+                "QPushButton { background: transparent; color: #64748b; border: none; "
+                "padding: 0px 2px; font-size: 11px; font-weight: 700; text-align: center; }"
+                "QPushButton:hover { color: #e2e8f0; }"
+            )
             return
         self.vpn_btn.setText(text)
         self.vpn_btn.setToolTip(tooltip)
         self.vpn_btn.setStyleSheet(
             f"QPushButton {{ background: transparent; color: {color}; border: none; "
-            f"padding: 0px 2px; font-size: 11px; font-weight: 700; }}"
+            f"padding: 0px 2px; font-size: 11px; font-weight: 700; text-align: center; }}"
             f"QPushButton:hover {{ color: #e2e8f0; }}"
         )
-        self.vpn_btn.show()
-        if hasattr(self, "vpn_div"):
-            self.vpn_div.show()
 
     def _apply_rrs_label(self, text: str, color: str, tooltip: str):
         if not hasattr(self, "rrs_lbl"):
@@ -3051,10 +3060,14 @@ class FakeRemoteViewer(QMainWindow):
             self.progress.setFormat(fmt)
             self.progress.setValue(0)
             self.status_lbl.hide()
+            if hasattr(self, "fps_lbl"):
+                self.fps_lbl.hide()
             self.progress.show()
         else:
             self.progress.hide()
             self.status_lbl.show()
+            if hasattr(self, "fps_lbl"):
+                self.fps_lbl.show()
 
     def _on_upload_done(self, ok: int, fail: int):
         self._set_progress_visible(False)
