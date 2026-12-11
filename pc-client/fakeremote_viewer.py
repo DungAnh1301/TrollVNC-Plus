@@ -1569,6 +1569,10 @@ class FakeRemoteViewer(QMainWindow):
             self._update_capcut_btn()
         QTimer.singleShot(150, self._register_global_hotkeys)
 
+        self._status_reset_timer = QTimer(self)
+        self._status_reset_timer.setSingleShot(True)
+        self._status_reset_timer.timeout.connect(self._reset_status_to_dot)
+
         self.scan_devices()
 
     def _load_config(self):
@@ -2384,9 +2388,26 @@ class FakeRemoteViewer(QMainWindow):
         self.viewport.release_modifiers()
         super().focusOutEvent(event)
 
+    def _schedule_status_reset(self, ms: int = 12000):
+        if hasattr(self, "_status_reset_timer"):
+            self._status_reset_timer.start(ms)
+
+    def _reset_status_to_dot(self):
+        if self._closing or not hasattr(self, "status_lbl"):
+            return
+        if hasattr(self, "viewport") and self.viewport.is_connected():
+            dev = self.current_device()
+            is_usb = bool(dev and dev.get("mode") == "usb")
+            tag = "USB siêu tốc" if is_usb else (dev.get("ip", "") if dev else "")
+            self.status_lbl.setText("●")
+            self.status_lbl.setToolTip(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
+            self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 700;")
+
     def add_log(self, msg: str):
         self.logs.append(msg)
         self.status_lbl.setText(msg[:90])
+        if hasattr(self, "viewport") and self.viewport.is_connected():
+            self._schedule_status_reset(12000)
 
     def _clear_usb_forwarders(self):
         for fw in self.usb_forwarders.values():
@@ -3096,6 +3117,7 @@ class FakeRemoteViewer(QMainWindow):
             self.status_lbl.setText(f"✓ {prefix}Đã gửi {ok} mục")
             self.status_lbl.setToolTip(f"{prefix}Đã gửi xong {ok} mục vào iPhone (Album: {self.upload_album or 'Gần đây'})")
             self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
+            self._schedule_status_reset(12000)
         else:
             err_vi = getattr(self.worker, "last_error_vi", "") if self.worker else ""
             if err_vi:
@@ -3105,6 +3127,7 @@ class FakeRemoteViewer(QMainWindow):
                 self.status_lbl.setText(f"✕ {prefix}{ok} xong, {fail} lỗi")
                 self.status_lbl.setToolTip("Xem ⚙ → Nhật ký để biết chi tiết lỗi")
             self.status_lbl.setStyleSheet("color: #f85149; font-size: 11px; font-weight: 600;")
+            self._schedule_status_reset(18000)
         if self._upload_queue:
             QTimer.singleShot(150, self._drain_upload_queue)
 
