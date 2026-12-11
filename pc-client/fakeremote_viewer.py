@@ -1901,7 +1901,7 @@ class FakeRemoteViewer(QMainWindow):
 
         root.addWidget(self.tb_widget)
 
-        # --- Equal 3-Part Status Strip (22px): [1/3 Stats / Upload %] | [1/3 VPN] | [1/3 RRS] ---
+        # --- 3-Part Status Strip (22px): [3/8 Stats / Upload %] | [2/8 VPN] | [3/8 RRS] ---
         self.st_widget = QWidget()
         self.st_widget.setFixedHeight(22)
         self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
@@ -1939,7 +1939,7 @@ class FakeRemoteViewer(QMainWindow):
         self.progress.hide()
         left_lay.addWidget(self.progress, 1)
 
-        st.addWidget(left_st, 1)
+        st.addWidget(left_st, 3)
 
         self.vpn_div = QFrame()
         self.vpn_div.setFrameShape(QFrame.VLine)
@@ -1947,7 +1947,7 @@ class FakeRemoteViewer(QMainWindow):
         self.vpn_div.setStyleSheet("background-color: #1e293b; border: none;")
         st.addWidget(self.vpn_div)
 
-        # Part 2 (1/3): Live VPN Country + City (always visible, clickable to refresh IP)
+        # Part 2 (2/8): Live VPN Country + City (always visible, clickable to refresh IP)
         self.vpn_btn = QPushButton("🛡️ —")
         self.vpn_btn.setFocusPolicy(Qt.NoFocus)
         self.vpn_btn.setCursor(Qt.PointingHandCursor)
@@ -1961,7 +1961,7 @@ class FakeRemoteViewer(QMainWindow):
         )
         self.vpn_btn.setToolTip("Vị trí VPN trên iPhone — Bấm để Check IP lại ngay")
         self.vpn_btn.clicked.connect(lambda: self._poll_active_rrs(force_vpn=True))
-        st.addWidget(self.vpn_btn, 1)
+        st.addWidget(self.vpn_btn, 2)
 
         st_div = QFrame()
         st_div.setFrameShape(QFrame.VLine)
@@ -1969,14 +1969,14 @@ class FakeRemoteViewer(QMainWindow):
         st_div.setStyleSheet("background-color: #1e293b; border: none;")
         st.addWidget(st_div)
 
-        # Part 3 (1/3): Active RRS Name
+        # Part 3 (3/8): Active RRS Name
         self.rrs_lbl = QLabel("—")
         self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
         self.rrs_lbl.setMinimumWidth(0)
         self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.rrs_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         self.rrs_lbl.setToolTip("Tên RRS đang chạy trên iPhone")
-        st.addWidget(self.rrs_lbl, 1)
+        st.addWidget(self.rrs_lbl, 3)
 
         self.fake_badge = QPushButton("LOG: OFF")
         self.fake_badge.setFocusPolicy(Qt.NoFocus)
