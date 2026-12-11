@@ -18,6 +18,8 @@
 #import <arpa/inet.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <ifaddrs.h>
+#import <net/if.h>
 #import <netinet/in.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
@@ -290,7 +292,100 @@ static void handlePing(int fd) {
     });
 }
 
-static void handleGetRRS(int fd) {
+static NSString *gVpnLastIfIP = @"";
+static CFAbsoluteTime gVpnLastFetchTime = 0;
+static BOOL gVpnFetching = NO;
+static NSString *gVpnPubIP = @"";
+static NSString *gVpnCountryCode = @"";
+static NSString *gVpnCountry = @"";
+static NSString *gVpnRegion = @"";
+static NSString *gVpnCity = @"";
+static NSString *gVpnISP = @"";
+
+static NSString *tvCurrentVPNInterfaceIP(void) {
+    struct ifaddrs *addrs = NULL;
+    if (getifaddrs(&addrs) != 0 || !addrs)
+        return @"";
+    NSString *foundIP = @"";
+    for (struct ifaddrs *cur = addrs; cur != NULL; cur = cur->ifa_next) {
+        if (!cur->ifa_addr || !cur->ifa_name)
+            continue;
+        if (!(cur->ifa_flags & IFF_UP) || (cur->ifa_flags & IFF_LOOPBACK))
+            continue;
+        if (cur->ifa_addr->sa_family != AF_INET)
+            continue;
+        NSString *ifName = [NSString stringWithUTF8String:cur->ifa_name];
+        if (!([ifName hasPrefix:@"utun"] || [ifName hasPrefix:@"ipsec"] || [ifName hasPrefix:@"ppp"]))
+            continue;
+        char ipBuf[INET_ADDRSTRLEN] = {0};
+        struct sockaddr_in *sin = (struct sockaddr_in *)cur->ifa_addr;
+        if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+            NSString *ipStr = [NSString stringWithUTF8String:ipBuf];
+            if (ipStr.length > 0 && ![ipStr hasPrefix:@"127."] && ![ipStr hasPrefix:@"169.254."]) {
+                foundIP = ipStr;
+                break;
+            }
+        }
+    }
+    freeifaddrs(addrs);
+    return foundIP;
+}
+
+static void tvRefreshVpnGeoIPIfNeeded(BOOL force, NSString *vpnIfIP) {
+    static dispatch_queue_t sVpnQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sVpnQueue = dispatch_queue_create("com.fakeremote.vpngeo", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(sVpnQueue, ^{
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        BOOL ifaceChanged = ![vpnIfIP isEqualToString:gVpnLastIfIP];
+        if (gVpnFetching)
+            return;
+        if (!force && !ifaceChanged && gVpnCountryCode.length > 0 && (now - gVpnLastFetchTime) < 90.0)
+            return;
+        if (ifaceChanged) {
+            // Clear stale location immediately when VPN toggles or switches server
+            gVpnLastIfIP = [vpnIfIP copy];
+            gVpnPubIP = @"";
+            gVpnCountryCode = @"";
+            gVpnCountry = @"";
+            gVpnRegion = @"";
+            gVpnCity = @"";
+            gVpnISP = @"";
+        }
+        gVpnFetching = YES;
+        NSURL *url = [NSURL URLWithString:@"http://ip-api.com/json/?fields=status,country,countryCode,region,city,isp,query"];
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 4.5;
+        cfg.timeoutIntervalForResource = 5.0;
+        NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+        NSURLSessionDataTask *task = [sess dataTaskWithURL:url
+                                         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                                             (void)resp;
+                                             dispatch_async(sVpnQueue, ^{
+                                                 if (!err && data.length > 0) {
+                                                     NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                                                     if ([j isKindOfClass:[NSDictionary class]] &&
+                                                         [[j[@"status"] description] isEqualToString:@"success"]) {
+                                                         gVpnPubIP = [j[@"query"] isKindOfClass:[NSString class]] ? j[@"query"] : @"";
+                                                         gVpnCountryCode = [j[@"countryCode"] isKindOfClass:[NSString class]] ? j[@"countryCode"] : @"";
+                                                         gVpnCountry = [j[@"country"] isKindOfClass:[NSString class]] ? j[@"country"] : @"";
+                                                         gVpnRegion = [j[@"region"] isKindOfClass:[NSString class]] ? j[@"region"] : @"";
+                                                         gVpnCity = [j[@"city"] isKindOfClass:[NSString class]] ? j[@"city"] : @"";
+                                                         gVpnISP = [j[@"isp"] isKindOfClass:[NSString class]] ? j[@"isp"] : @"";
+                                                         gVpnLastFetchTime = CFAbsoluteTimeGetCurrent();
+                                                     }
+                                                 }
+                                                 gVpnFetching = NO;
+                                             });
+                                             [sess finishTasksAndInvalidate];
+                                         }];
+        [task resume];
+    });
+}
+
+static void handleGetRRS(int fd, NSString *query) {
     NSString *plistPath = @"/private/var/mobile/Library/Preferences/com.ienthach.XoaInfoConfig.plist";
     NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:plistPath];
     NSString *lastRRS = @"";
@@ -313,12 +408,25 @@ static void handleGetRRS(int fd) {
         }
     }
     NSString *display = noteName.length > 0 ? noteName : (lastRRS.length > 0 ? lastRRS : @"");
+
+    NSString *vpnIfIP = tvCurrentVPNInterfaceIP();
+    BOOL forceVpn = (query.length > 0 && [query containsString:@"refresh_vpn=1"]);
+    tvRefreshVpnGeoIPIfNeeded(forceVpn, vpnIfIP);
+
     sendJSONResponse(fd, 200, @"OK", @{
         @"ok" : @YES,
         @"hasConfig" : @(cfg != nil),
         @"rrsId" : lastRRS,
         @"rrsName" : noteName,
         @"display" : display,
+        @"vpnOn" : @(vpnIfIP.length > 0),
+        @"vpnIfIp" : vpnIfIP ?: @"",
+        @"vpnIp" : gVpnPubIP ?: @"",
+        @"vpnCountryCode" : gVpnCountryCode ?: @"",
+        @"vpnCountry" : gVpnCountry ?: @"",
+        @"vpnRegion" : gVpnRegion ?: @"",
+        @"vpnCity" : gVpnCity ?: @"",
+        @"vpnIsp" : gVpnISP ?: @"",
     });
 }
 
@@ -743,7 +851,7 @@ static void handleClientConnection(int cfd) {
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/ping"]) {
             handlePing(cfd);
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/rrs"]) {
-            handleGetRRS(cfd);
+            handleGetRRS(cfd, query);
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/albums"]) {
             handleListAlbums(cfd);
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/files"]) {
