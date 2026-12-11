@@ -331,6 +331,40 @@ static NSString *tvCurrentVPNInterfaceIP(void) {
     return foundIP;
 }
 
+static BOOL tvApplyGeoIPJson(NSDictionary *j, BOOL isIpInfo) {
+    if (![j isKindOfClass:[NSDictionary class]])
+        return NO;
+    if (!isIpInfo) {
+        id okVal = j[@"success"];
+        if (okVal && [okVal respondsToSelector:@selector(boolValue)] && ![okVal boolValue])
+            return NO;
+        NSString *cc = [j[@"country_code"] isKindOfClass:[NSString class]] ? j[@"country_code"] : @"";
+        if (cc.length == 0)
+            return NO;
+        gVpnPubIP = [j[@"ip"] isKindOfClass:[NSString class]] ? j[@"ip"] : @"";
+        gVpnCountryCode = cc;
+        gVpnCountry = [j[@"country"] isKindOfClass:[NSString class]] ? j[@"country"] : cc;
+        gVpnRegion = [j[@"region_code"] isKindOfClass:[NSString class]] ? j[@"region_code"] : @"";
+        gVpnCity = [j[@"city"] isKindOfClass:[NSString class]] ? j[@"city"] : @"";
+        NSDictionary *conn = [j[@"connection"] isKindOfClass:[NSDictionary class]] ? j[@"connection"] : nil;
+        gVpnISP = (conn && [conn[@"isp"] isKindOfClass:[NSString class]]) ? conn[@"isp"] : @"";
+        gVpnLastFetchTime = CFAbsoluteTimeGetCurrent();
+        return YES;
+    } else {
+        NSString *cc = [j[@"country"] isKindOfClass:[NSString class]] ? j[@"country"] : @"";
+        if (cc.length == 0)
+            return NO;
+        gVpnPubIP = [j[@"ip"] isKindOfClass:[NSString class]] ? j[@"ip"] : @"";
+        gVpnCountryCode = cc;
+        gVpnCountry = cc;
+        gVpnRegion = [j[@"region"] isKindOfClass:[NSString class]] ? j[@"region"] : @"";
+        gVpnCity = [j[@"city"] isKindOfClass:[NSString class]] ? j[@"city"] : @"";
+        gVpnISP = [j[@"org"] isKindOfClass:[NSString class]] ? j[@"org"] : @"";
+        gVpnLastFetchTime = CFAbsoluteTimeGetCurrent();
+        return YES;
+    }
+}
+
 static void tvRefreshVpnGeoIPIfNeeded(BOOL force, NSString *vpnIfIP) {
     static dispatch_queue_t sVpnQueue = nil;
     static dispatch_once_t onceToken;
@@ -355,33 +389,48 @@ static void tvRefreshVpnGeoIPIfNeeded(BOOL force, NSString *vpnIfIP) {
             gVpnISP = @"";
         }
         gVpnFetching = YES;
-        NSURL *url = [NSURL URLWithString:@"http://ip-api.com/json/?fields=status,country,countryCode,region,city,isp,query"];
+
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         cfg.timeoutIntervalForRequest = 4.5;
-        cfg.timeoutIntervalForResource = 5.0;
+        cfg.timeoutIntervalForResource = 6.0;
         NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
-        NSURLSessionDataTask *task = [sess dataTaskWithURL:url
-                                         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-                                             (void)resp;
-                                             dispatch_async(sVpnQueue, ^{
-                                                 if (!err && data.length > 0) {
-                                                     NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                                                     if ([j isKindOfClass:[NSDictionary class]] &&
-                                                         [[j[@"status"] description] isEqualToString:@"success"]) {
-                                                         gVpnPubIP = [j[@"query"] isKindOfClass:[NSString class]] ? j[@"query"] : @"";
-                                                         gVpnCountryCode = [j[@"countryCode"] isKindOfClass:[NSString class]] ? j[@"countryCode"] : @"";
-                                                         gVpnCountry = [j[@"country"] isKindOfClass:[NSString class]] ? j[@"country"] : @"";
-                                                         gVpnRegion = [j[@"region"] isKindOfClass:[NSString class]] ? j[@"region"] : @"";
-                                                         gVpnCity = [j[@"city"] isKindOfClass:[NSString class]] ? j[@"city"] : @"";
-                                                         gVpnISP = [j[@"isp"] isKindOfClass:[NSString class]] ? j[@"isp"] : @"";
-                                                         gVpnLastFetchTime = CFAbsoluteTimeGetCurrent();
-                                                     }
-                                                 }
-                                                 gVpnFetching = NO;
-                                             });
-                                             [sess finishTasksAndInvalidate];
-                                         }];
-        [task resume];
+
+        // Primary: HTTPS ipwho.is (bypasses iOS ATS which blocks plain http://); fallback: HTTPS ipinfo.io
+        NSMutableURLRequest *req1 = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://ipwho.is/"]];
+        [req1 setValue:@"curl/8.0" forHTTPHeaderField:@"User-Agent"];
+        NSURLSessionDataTask *t1 = [sess dataTaskWithRequest:req1
+                                           completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                                               (void)resp;
+                                               __block BOOL parsed = NO;
+                                               if (!err && data.length > 0) {
+                                                   NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                                                   dispatch_sync(sVpnQueue, ^{
+                                                       parsed = tvApplyGeoIPJson(j, NO);
+                                                   });
+                                               }
+                                               if (parsed) {
+                                                   dispatch_async(sVpnQueue, ^{ gVpnFetching = NO; });
+                                                   [sess finishTasksAndInvalidate];
+                                                   return;
+                                               }
+                                               // Fallback to HTTPS ipinfo.io/json
+                                               NSMutableURLRequest *req2 = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://ipinfo.io/json"]];
+                                               [req2 setValue:@"curl/8.0" forHTTPHeaderField:@"User-Agent"];
+                                               NSURLSessionDataTask *t2 = [sess dataTaskWithRequest:req2
+                                                                                  completionHandler:^(NSData *d2, NSURLResponse *r2, NSError *e2) {
+                                                                                      (void)r2;
+                                                                                      dispatch_async(sVpnQueue, ^{
+                                                                                          if (!e2 && d2.length > 0) {
+                                                                                              NSDictionary *j2 = [NSJSONSerialization JSONObjectWithData:d2 options:0 error:nil];
+                                                                                              tvApplyGeoIPJson(j2, YES);
+                                                                                          }
+                                                                                          gVpnFetching = NO;
+                                                                                      });
+                                                                                      [sess finishTasksAndInvalidate];
+                                                                                  }];
+                                               [t2 resume];
+                                           }];
+        [t1 resume];
     });
 }
 
