@@ -1432,6 +1432,7 @@ class FakeRemoteViewer(QMainWindow):
     capcut_fs_changed = Signal()
     reconnect_ready = Signal(dict)
     rrs_updated = Signal(str, str, str)
+    vpn_updated = Signal(str, str, str, bool)
 
     def __init__(self):
         super().__init__()
@@ -1542,8 +1543,9 @@ class FakeRemoteViewer(QMainWindow):
         self._reconnect_timer.timeout.connect(self._check_auto_reconnect)
         self._reconnect_timer.start(2500)
 
-        # Poll active FakeInfo RRS name from iPhone every 3s
+        # Poll active FakeInfo RRS + VPN location from iPhone every 3s
         self.rrs_updated.connect(self._apply_rrs_label)
+        self.vpn_updated.connect(self._apply_vpn_badge)
         self._rrs_timer = QTimer(self)
         self._rrs_timer.timeout.connect(self._poll_active_rrs)
         self._rrs_timer.start(3000)
@@ -1899,13 +1901,13 @@ class FakeRemoteViewer(QMainWindow):
 
         root.addWidget(self.tb_widget)
 
-        # --- Slim Split Status Strip (22px): Left = concise Log / full-column Progress | Right = Active RRS ---
+        # --- Slim Single-Row Status Strip (22px): ● + FPS·ms | 🛡️ VPN | 🟢 RRS ---
         self.st_widget = QWidget()
         self.st_widget.setFixedHeight(22)
         self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
         st = QHBoxLayout(self.st_widget)
-        st.setContentsMargins(8, 2, 8, 2)
-        st.setSpacing(6)
+        st.setContentsMargins(6, 2, 6, 2)
+        st.setSpacing(5)
 
         left_st = QWidget()
         left_st.setStyleSheet("background: transparent; border: none;")
@@ -1913,27 +1915,46 @@ class FakeRemoteViewer(QMainWindow):
         left_lay.setContentsMargins(0, 0, 0, 0)
         left_lay.setSpacing(0)
 
-        self.status_lbl = QLabel("Đang tìm iPhone...")
+        self.status_lbl = QLabel("●")
         self.status_lbl.setStyleSheet("color: #8b949e; font-size: 11px;")
-        self.status_lbl.setMinimumWidth(0)
-        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        left_lay.addWidget(self.status_lbl, 1)
+        self.status_lbl.setToolTip("Đang tìm iPhone...")
+        left_lay.addWidget(self.status_lbl)
 
         self.progress = QProgressBar()
         self.progress.setFixedHeight(15)
-        self.progress.setMinimumWidth(0)
-        self.progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.progress.setFormat("Đang gửi... %p%")
+        self.progress.setMinimumWidth(70)
+        self.progress.setFormat("Gửi %p%")
         self.progress.setValue(0)
         self.progress.hide()
-        left_lay.addWidget(self.progress, 1)
+        left_lay.addWidget(self.progress)
 
-        st.addWidget(left_st, 1)
+        st.addWidget(left_st)
 
-        self.fps_lbl = QLabel("— FPS")
+        self.fps_lbl = QLabel("—")
         self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
-        self.fps_lbl.setToolTip("Tốc độ khung hình thực tế (VNC chỉ gửi frame khi màn hình iPhone chuyển động)")
+        self.fps_lbl.setToolTip("Tốc độ khung hình & độ trễ thực tế")
         st.addWidget(self.fps_lbl)
+
+        self.vpn_div = QFrame()
+        self.vpn_div.setFrameShape(QFrame.VLine)
+        self.vpn_div.setFixedWidth(1)
+        self.vpn_div.setStyleSheet("background-color: #1e293b; border: none;")
+        self.vpn_div.hide()
+        st.addWidget(self.vpn_div)
+
+        self.vpn_btn = QPushButton("🛡️ —")
+        self.vpn_btn.setFocusPolicy(Qt.NoFocus)
+        self.vpn_btn.setCursor(Qt.PointingHandCursor)
+        self.vpn_btn.setFixedHeight(17)
+        self.vpn_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #38bdf8; border: none; "
+            "padding: 0px 2px; font-size: 11px; font-weight: 700; }"
+            "QPushButton:hover { color: #7dd3fc; }"
+        )
+        self.vpn_btn.setToolTip("Vị trí VPN trên iPhone — Bấm để Check IP lại ngay")
+        self.vpn_btn.clicked.connect(lambda: self._poll_active_rrs(force_vpn=True))
+        self.vpn_btn.hide()
+        st.addWidget(self.vpn_btn)
 
         st_div = QFrame()
         st_div.setFrameShape(QFrame.VLine)
@@ -2645,9 +2666,9 @@ class FakeRemoteViewer(QMainWindow):
             self.dev_combo.setToolTip(f"{dev_label}\nUDID: {dev.get('udid')}")
         elif dev and dev.get("ip"):
             self.dev_combo.setToolTip(f"{dev_label}\nIP: {dev.get('ip')}")
-        self.status_lbl.setText(f"● {short_tag}")
+        self.status_lbl.setText("●")
         self.status_lbl.setToolTip(f"Đã kết nối ({tag}) — Full bàn phím & kéo thả ảnh/video")
-        self.status_lbl.setStyleSheet("color: #3fb950; font-size: 11px; font-weight: 600;")
+        self.status_lbl.setStyleSheet("color: #3fb950; font-size: 12px; font-weight: 700;")
         self.viewport.setFocus()
         with self._clip_lock:
             self._last_pushed_clip = ""
@@ -2659,14 +2680,14 @@ class FakeRemoteViewer(QMainWindow):
         if self._closing or not hasattr(self, "fps_lbl"):
             return
         if not self.viewport.is_connected():
-            self.fps_lbl.setText("— FPS")
+            self.fps_lbl.setText("—")
             self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
             return
         frames, nbytes, dec_ms = self.viewport.consume_stats()
         preset_map = {3000: "SD", 6000: "HD", 12000: "Full HD", 20000: "Ultra HD"}
         preset_txt = preset_map.get(self.h264_bitrate_kbps, f"{self.h264_bitrate_kbps // 1000}M")
         if frames <= 0:
-            self.fps_lbl.setText("0 FPS · 0ms")
+            self.fps_lbl.setText("0FPS·0ms")
             self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
             self.fps_lbl.setToolTip(
                 f"Màn hình iPhone đang đứng yên (0 FPS — tiết kiệm pin & CPU)\n"
@@ -2678,9 +2699,9 @@ class FakeRemoteViewer(QMainWindow):
         avg_ms = dec_ms / frames
         color = "#3fb950" if frames >= 24 else ("#38bdf8" if frames >= 12 else "#94a3b8")
         if nbytes > 0:
-            self.fps_lbl.setText(f"{frames} FPS · {avg_ms:.0f}ms · {mbps:.1f}M")
+            self.fps_lbl.setText(f"{frames}FPS·{avg_ms:.0f}ms")
         else:
-            self.fps_lbl.setText(f"{frames} FPS")
+            self.fps_lbl.setText(f"{frames}FPS")
         self.fps_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 700;")
         self.fps_lbl.setToolTip(
             f"Tốc độ khung hình: {frames} FPS | Chế độ: {preset_txt}\n"
@@ -2692,12 +2713,56 @@ class FakeRemoteViewer(QMainWindow):
         if self._closing:
             return
         if hasattr(self, "fps_lbl"):
-            self.fps_lbl.setText("— FPS")
+            self.fps_lbl.setText("—")
             self.fps_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
-        self.status_lbl.setText("Mất kết nối — đang nối lại...")
+        self.status_lbl.setText("● Đang nối...")
         self.status_lbl.setToolTip("Mất kết nối — đang chờ tự nối lại...")
         self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
         self._apply_rrs_label("—", "#64748b", "Chưa kết nối iPhone")
+        self._apply_vpn_badge("", "#64748b", "", False)
+
+    @staticmethod
+    def _short_city_code(city: str, region: str = "") -> str:
+        c = (city or "").strip()
+        if not c:
+            return (region or "").strip().upper()[:3]
+        known = {
+            "los angeles": "LA", "new york": "NY", "san jose": "SJ", "san francisco": "SF",
+            "dallas": "DAL", "miami": "MIA", "chicago": "CHI", "seattle": "SEA",
+            "atlanta": "ATL", "washington": "DC", "new jersey": "NJ", "las vegas": "LV",
+            "phoenix": "PHX", "houston": "HOU", "denver": "DEN", "boston": "BOS",
+            "ashburn": "ASH", "silicon valley": "SV", "tokyo": "TYO", "osaka": "OSA",
+            "singapore": "SG", "hong kong": "HK", "london": "LON", "frankfurt": "FRA",
+            "paris": "PAR", "amsterdam": "AMS", "toronto": "TOR", "sydney": "SYD",
+            "seoul": "SEL", "taipei": "TPE", "ho chi minh": "HCM", "ho chi minh city": "HCM",
+            "hanoi": "HAN", "ha noi": "HAN",
+        }
+        low = c.lower()
+        if low in known:
+            return known[low]
+        words = [w for w in c.replace("-", " ").split() if w and w[0].isalnum()]
+        if len(words) >= 2:
+            return "".join(w[0].upper() for w in words[:3])
+        return c[:3].upper()
+
+    def _apply_vpn_badge(self, text: str, color: str, tooltip: str, visible: bool):
+        if not hasattr(self, "vpn_btn"):
+            return
+        if not visible or not text:
+            self.vpn_btn.hide()
+            if hasattr(self, "vpn_div"):
+                self.vpn_div.hide()
+            return
+        self.vpn_btn.setText(text)
+        self.vpn_btn.setToolTip(tooltip)
+        self.vpn_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {color}; border: none; "
+            f"padding: 0px 2px; font-size: 11px; font-weight: 700; }}"
+            f"QPushButton:hover {{ color: #e2e8f0; }}"
+        )
+        self.vpn_btn.show()
+        if hasattr(self, "vpn_div"):
+            self.vpn_div.show()
 
     def _apply_rrs_label(self, text: str, color: str, tooltip: str):
         if not hasattr(self, "rrs_lbl"):
@@ -2706,13 +2771,15 @@ class FakeRemoteViewer(QMainWindow):
         self.rrs_lbl.setToolTip(tooltip)
         self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
 
-    def _poll_active_rrs(self):
+    def _poll_active_rrs(self, force_vpn: bool = False):
         if self._closing or self._rrs_poll_busy:
             return
         host, port, _ = self.resolve_endpoint("media")
         if not host or not port:
             return
-        url = f"http://{host}:{port}/api/rrs"
+        url = f"http://{host}:{port}/api/rrs" + ("?refresh_vpn=1" if force_vpn else "")
+        if force_vpn:
+            self._apply_vpn_badge("🛡️ ...", "#94a3b8", "Đang kiểm tra lại IP/VPN trên iPhone...", True)
         self._rrs_poll_busy = True
 
         def _worker():
@@ -2733,16 +2800,52 @@ class FakeRemoteViewer(QMainWindow):
                         self.rrs_updated.emit(f"🟢 {disp}", "#34d399", tip)
                     else:
                         self.rrs_updated.emit("⚪ Máy mới", "#94a3b8", "Đang chạy máy mới (chưa restore RRS)")
+
+                    if "vpnOn" in data:
+                        vpn_on = bool(data.get("vpnOn"))
+                        cc = str(data.get("vpnCountryCode") or "").strip().upper()
+                        country = str(data.get("vpnCountry") or "").strip()
+                        region = str(data.get("vpnRegion") or "").strip()
+                        city = str(data.get("vpnCity") or "").strip()
+                        pub_ip = str(data.get("vpnIp") or "").strip()
+                        isp = str(data.get("vpnIsp") or "").strip()
+                        city_code = self._short_city_code(city, region)
+                        if vpn_on:
+                            loc_short = f"{cc}-{city_code}" if (cc and city_code and city_code != cc) else (cc or "VPN")
+                            v_txt = f"🛡️ {loc_short}"
+                            v_col = "#38bdf8"
+                            v_tip = (
+                                f"VPN: ĐANG BẬT\n"
+                                f"Vị trí: {city or '—'}, {country or cc or '—'}\n"
+                                f"IP: {pub_ip or 'Đang lấy...'}\n"
+                                f"ISP: {isp or '—'}\n"
+                                f"(Bấm vào để Check IP lại ngay)"
+                            )
+                        else:
+                            loc_short = f"{cc}-{city_code}" if (cc and city_code and city_code != cc) else (cc or "")
+                            v_txt = f"⚠️ NoVPN" + (f" ({cc})" if cc else "")
+                            v_col = "#f59e0b"
+                            v_tip = (
+                                f"VPN: ĐANG TẮT (chú ý bật VPN trước khi vào TikTok!)\n"
+                                f"IP hiện tại: {pub_ip or '—'} ({city or '—'}, {country or cc or '—'})\n"
+                                f"(Bấm vào để Check IP lại ngay)"
+                            )
+                        self.vpn_updated.emit(v_txt, v_col, v_tip, True)
+                    else:
+                        self.vpn_updated.emit("", "#64748b", "", False)
                 elif r.status_code == 404:
                     self.rrs_updated.emit(
                         "⚪ Cần update iPhone",
                         "#f59e0b",
                         "Cài bản fakeRemote.tipa mới trên iPhone để tự động hiện tên RRS đang chạy",
                     )
+                    self.vpn_updated.emit("", "#64748b", "", False)
             except Exception:
                 pass
             finally:
                 self._rrs_poll_busy = False
+                if force_vpn:
+                    QTimer.singleShot(1600, self._poll_active_rrs)
 
         threading.Thread(target=_worker, daemon=True).start()
 
