@@ -1433,6 +1433,8 @@ class FakeRemoteViewer(QMainWindow):
     reconnect_ready = Signal(dict)
     rrs_updated = Signal(str, str, str)
     vpn_updated = Signal(str, str, str, bool)
+    wake_scan_ready = Signal()
+    vpn_recheck_ready = Signal()
 
     def __init__(self):
         super().__init__()
@@ -1546,6 +1548,8 @@ class FakeRemoteViewer(QMainWindow):
         # Poll active FakeInfo RRS + VPN location from iPhone every 3s
         self.rrs_updated.connect(self._apply_rrs_label)
         self.vpn_updated.connect(self._apply_vpn_badge)
+        self.wake_scan_ready.connect(self.scan_devices)
+        self.vpn_recheck_ready.connect(lambda: QTimer.singleShot(1600, self._poll_active_rrs))
         self._rrs_timer = QTimer(self)
         self._rrs_timer.timeout.connect(self._poll_active_rrs)
         self._rrs_timer.start(3000)
@@ -2513,7 +2517,7 @@ class FakeRemoteViewer(QMainWindow):
                     ok, _info = self._launch_fakeremote_app_usb(udid)
                     if ok:
                         time.sleep(1.8)
-                    QTimer.singleShot(0, self.scan_devices)
+                    self.wake_scan_ready.emit()
 
                 threading.Thread(target=_wake_bg, daemon=True).start()
                 return
@@ -2854,7 +2858,7 @@ class FakeRemoteViewer(QMainWindow):
             finally:
                 self._rrs_poll_busy = False
                 if force_vpn:
-                    QTimer.singleShot(1600, self._poll_active_rrs)
+                    self.vpn_recheck_ready.emit()
 
         threading.Thread(target=_worker, daemon=True).start()
 
