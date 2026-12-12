@@ -99,7 +99,11 @@ user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
 user32.IsClipboardFormatAvailable.restype = wt.BOOL
 user32.GetClipboardData.argtypes = [wt.UINT]
 user32.GetClipboardData.restype = wt.HANDLE
+CF_BITMAP = 2
+CF_DIB = 8
 CF_UNICODETEXT = 13
+CF_HDROP = 15
+CF_DIBV5 = 17
 GA_ROOT = 2
 WM_HOTKEY = 0x0312
 MOD_ALT = 0x0001
@@ -1135,19 +1139,19 @@ class AutoUpdateWorker(QThread):
                 "tasklist /FI \"PID eq %PID%\" 2>NUL | find /I \"%PID%\" >NUL\r\n"
                 "if not errorlevel 1 (\r\n"
                 "    set /a TRIES+=1\r\n"
-                "    if %TRIES% GEQ 20 goto forcekill\r\n"
-                "    timeout /t 1 /nobreak >NUL\r\n"
+                "    if %TRIES% GEQ 15 goto forcekill\r\n"
+                "    ping -n 2 127.0.0.1 >NUL\r\n"
                 "    goto waitloop\r\n"
                 ")\r\n"
                 "goto docopy\r\n"
                 ":forcekill\r\n"
                 "taskkill /PID %PID% /F >NUL 2>&1\r\n"
-                "timeout /t 1 /nobreak >NUL\r\n"
+                "ping -n 2 127.0.0.1 >NUL\r\n"
                 ":docopy\r\n"
-                "timeout /t 1 /nobreak >NUL\r\n"
+                "ping -n 2 127.0.0.1 >NUL\r\n"
                 "robocopy \"%SRC%\" \"%DST%\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP >NUL\r\n"
                 "start \"\" /D \"%DST%\" \"%EXE%\"\r\n"
-                "timeout /t 2 /nobreak >NUL\r\n"
+                "ping -n 3 127.0.0.1 >NUL\r\n"
                 "rmdir /S /Q \"%~dp0\" >NUL 2>&1\r\n"
             )
             bat_path.write_text(bat_content, encoding="utf-8")
@@ -1677,6 +1681,10 @@ class FakeRemoteViewer(QMainWindow):
         self._clip_lock = threading.Lock()
         self._clip_push_gen = 0
         self._clip_push_inflight = 0
+        self._clip_inflight_text = ""
+        self._clip_inflight_done = threading.Event()
+        self._clip_inflight_done.set()
+        self._clip_session = requests.Session()
         self._last_pc_clip_ts = 0.0
         self._last_win_clip_seq = int(user32.GetClipboardSequenceNumber() or 0)
         self._last_seen_rrs_key = ""
@@ -2491,12 +2499,29 @@ class FakeRemoteViewer(QMainWindow):
         self._push_clipboard_async(text, gen)
 
     def _sync_pc_clipboard_before_paste(self):
-        """Guaranteed synchronous push right before Ctrl+V (~15-25ms over USB) so iOS UIPasteboard is always fresh."""
+        """Zero-delay fast-path before Ctrl+V: skip HTTP if already synced; only push when text genuinely changed."""
         if self._closing:
             return
+        seq = int(user32.GetClipboardSequenceNumber() or 0)
+        with self._clip_lock:
+            if seq and seq == self._last_win_clip_seq and self._last_pushed_clip and self._clip_push_inflight == 0:
+                return
         text = self._read_pc_clipboard_text()
         if not text:
             return
+        if seq:
+            self._last_win_clip_seq = seq
+        wait_ev = None
+        with self._clip_lock:
+            if text == self._last_pushed_clip and self._clip_push_inflight == 0:
+                return
+            if self._clip_push_inflight > 0 and text == self._clip_inflight_text:
+                wait_ev = self._clip_inflight_done
+        if wait_ev is not None:
+            wait_ev.wait(timeout=0.25)
+            with self._clip_lock:
+                if text == self._last_pushed_clip:
+                    return
         host, port, _ = self.resolve_endpoint("media")
         if not host or not port:
             return
@@ -2507,11 +2532,11 @@ class FakeRemoteViewer(QMainWindow):
             self._clip_push_inflight += 1
         url = f"http://{host}:{port}/api/clipboard"
         try:
-            r = requests.post(
+            r = self._clip_session.post(
                 url,
                 data=text.encode("utf-8"),
                 headers={"Content-Type": "text/plain; charset=utf-8"},
-                timeout=0.75,
+                timeout=0.35,
             )
             if r.status_code == 200:
                 with self._clip_lock:
@@ -2535,16 +2560,19 @@ class FakeRemoteViewer(QMainWindow):
                 self._last_pc_clip_ts = time.monotonic()
         url = f"http://{host}:{port}/api/clipboard"
         payload = text.encode("utf-8")
+        done_ev = threading.Event()
         with self._clip_lock:
             self._clip_push_inflight += 1
+            self._clip_inflight_text = text
+            self._clip_inflight_done = done_ev
 
         def _send():
             try:
-                r = requests.post(
+                r = self._clip_session.post(
                     url,
                     data=payload,
                     headers={"Content-Type": "text/plain; charset=utf-8"},
-                    timeout=2.0,
+                    timeout=1.5,
                 )
                 if r.status_code == 200:
                     with self._clip_lock:
@@ -2556,6 +2584,7 @@ class FakeRemoteViewer(QMainWindow):
             finally:
                 with self._clip_lock:
                     self._clip_push_inflight = max(0, self._clip_push_inflight - 1)
+                done_ev.set()
 
         threading.Thread(target=_send, daemon=True).start()
 
@@ -2666,20 +2695,30 @@ class FakeRemoteViewer(QMainWindow):
 
     def _try_paste_clipboard_media(self) -> bool:
         """If Windows clipboard holds a screenshot/image or copied files, upload them straight to iPhone."""
+        # Fast Win32 format check (~0.01ms) to avoid slow Windows OLE mimeData() COM queries on plain-text Ctrl+V
+        has_file_fmt = bool(user32.IsClipboardFormatAvailable(CF_HDROP))
+        has_img_fmt = bool(
+            user32.IsClipboardFormatAvailable(CF_DIB)
+            or user32.IsClipboardFormatAvailable(CF_BITMAP)
+            or user32.IsClipboardFormatAvailable(CF_DIBV5)
+        )
+        if not has_file_fmt and not has_img_fmt:
+            return False
+
         clip = QApplication.clipboard()
         mime = clip.mimeData()
         if not mime:
             return False
 
         # 1. Copied files/videos/photos from Windows Explorer (Ctrl+C -> Ctrl+V)
-        if mime.hasUrls():
+        if has_file_fmt and mime.hasUrls():
             paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
             if paths:
                 self.start_upload(paths)
                 return True
 
         # 2. Screenshot (Win+Shift+S) or copied image -> save temp PNG & push straight to iPhone Photos
-        if mime.hasImage():
+        if has_img_fmt and mime.hasImage():
             img = clip.image()
             if not img.isNull():
                 tmp_path = os.path.join(
@@ -2751,10 +2790,13 @@ class FakeRemoteViewer(QMainWindow):
         self._capcut_watcher.stop()
         self.viewport.disconnect_vnc()
         self._clear_usb_forwarders()
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             subprocess.Popen(
                 ["cmd.exe", "/c", bat_path, str(os.getpid()), stage_root, dst_dir, exe_path],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 creationflags=flags,
                 close_fds=True,
             )
@@ -2764,6 +2806,7 @@ class FakeRemoteViewer(QMainWindow):
             self.add_log(f"[Update] Không chạy được script cập nhật: {e}")
             return
         QApplication.quit()
+        QTimer.singleShot(800, lambda: os._exit(0))
 
     def _reset_status_to_dot(self):
         if self._closing or not hasattr(self, "status_lbl"):
