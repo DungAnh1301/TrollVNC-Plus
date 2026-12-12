@@ -29,6 +29,8 @@ from PySide6.QtGui import (
     QPainter,
     QColor,
     QPen,
+    QFont,
+    QFontMetricsF,
     QGuiApplication,
     QKeySequence,
 )
@@ -2361,26 +2363,48 @@ class FakeRemoteViewer(QMainWindow):
                     QTimer.singleShot(0, self._remember_window_geometry)
         return super().nativeEvent(eventType, message)
 
+    def _fit_font_px(self, widget: QWidget, text: str, bold: bool = True, max_px: float | None = None, min_px: float = 7.5) -> float:
+        """Compute the largest font size (in px) so `text` fits inside `widget.width()` without clipping."""
+        cap = max_px if max_px is not None else self._st_font_px
+        avail = widget.width() - 6
+        if avail <= 12 or not text:
+            return cap
+        px = cap
+        while px > min_px:
+            f = QFont("Segoe UI")
+            f.setPixelSize(max(1, int(px + 0.5)))
+            if bold:
+                f.setWeight(QFont.Bold)
+            # 1.12 safety margin accounts for Windows ClearType / fractional DPI kerning
+            if QFontMetricsF(f).horizontalAdvance(text) * 1.12 <= avail:
+                return px
+            px = round(px - 0.5, 1)
+        return min_px
+
+    def _apply_all_status_fonts(self):
+        if hasattr(self, "fps_lbl"):
+            px = self._fit_font_px(self.fps_lbl, self.fps_lbl.text(), bold=True)
+            self.fps_lbl.setStyleSheet(f"color: {self._fps_color}; font-size: {px}px; font-weight: 700;")
+        if hasattr(self, "vpn_btn"):
+            px = self._fit_font_px(self.vpn_btn, self.vpn_btn.text(), bold=True)
+            self.vpn_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {self._vpn_color}; border: none; "
+                f"padding: 0px 1px; font-size: {px}px; font-weight: 700; text-align: center; }}"
+                f"QPushButton:hover {{ color: #e2e8f0; }}"
+            )
+        if hasattr(self, "fake_info_lbl"):
+            px = self._fit_font_px(self.fake_info_lbl, self.fake_info_lbl.text(), bold=True)
+            self.fake_info_lbl.setStyleSheet(f"color: {self._fake_info_color}; font-size: {px}px; font-weight: 700;")
+        if hasattr(self, "rrs_lbl"):
+            px = self._fit_font_px(self.rrs_lbl, self.rrs_lbl.text(), bold=False)
+            self.rrs_lbl.setStyleSheet(f"color: {self._rrs_color}; font-size: {px}px; font-weight: 600;")
+
     def _update_responsive_status_font(self):
         if not hasattr(self, "st_widget"):
             return
         w = max(self.width(), 240)
-        px = max(8.5, min(11.5, round((w / 370.0) * 10.5 * 2) / 2.0))
-        if abs(px - self._st_font_px) < 0.25:
-            return
-        self._st_font_px = px
-        if hasattr(self, "fps_lbl"):
-            self.fps_lbl.setStyleSheet(f"color: {self._fps_color}; font-size: {px}px; font-weight: 700;")
-        if hasattr(self, "vpn_btn"):
-            self.vpn_btn.setStyleSheet(
-                f"QPushButton {{ background: transparent; color: {self._vpn_color}; border: none; "
-                f"padding: 0px 2px; font-size: {px}px; font-weight: 700; text-align: center; }}"
-                f"QPushButton:hover {{ color: #e2e8f0; }}"
-            )
-        if hasattr(self, "fake_info_lbl"):
-            self.fake_info_lbl.setStyleSheet(f"color: {self._fake_info_color}; font-size: {px}px; font-weight: 700;")
-        if hasattr(self, "rrs_lbl"):
-            self.rrs_lbl.setStyleSheet(f"color: {self._rrs_color}; font-size: {px}px; font-weight: 600;")
+        self._st_font_px = max(8.5, min(11.5, round((w / 370.0) * 10.5 * 2) / 2.0))
+        self._apply_all_status_fonts()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3071,7 +3095,8 @@ class FakeRemoteViewer(QMainWindow):
         if frames <= 0:
             self.fps_lbl.setText("0FPS·0ms")
             self._fps_color = "#64748b"
-            self.fps_lbl.setStyleSheet(f"color: #64748b; font-size: {self._st_font_px}px; font-weight: 600;")
+            px = self._fit_font_px(self.fps_lbl, "0FPS·0ms", bold=False)
+            self.fps_lbl.setStyleSheet(f"color: #64748b; font-size: {px}px; font-weight: 600;")
             self.fps_lbl.setToolTip(
                 f"Màn hình iPhone đang đứng yên (0 FPS — tiết kiệm pin & CPU)\n"
                 f"Chế độ H.264: {preset_txt}"
@@ -3082,11 +3107,21 @@ class FakeRemoteViewer(QMainWindow):
         avg_ms = dec_ms / frames
         color = "#3fb950" if frames >= 24 else ("#38bdf8" if frames >= 12 else "#94a3b8")
         if nbytes > 0:
-            self.fps_lbl.setText(f"{frames} FPS · {avg_ms:.0f}ms · {mbps:.1f}M")
+            full_txt = f"{frames} FPS · {avg_ms:.0f}ms · {mbps:.1f}M"
+            mid_txt = f"{frames}F·{avg_ms:.0f}ms·{mbps:.1f}M"
+            short_txt = f"{frames}FPS·{avg_ms:.0f}ms"
+            if self._fit_font_px(self.fps_lbl, full_txt, bold=True, min_px=8.5) > 8.5:
+                txt = full_txt
+            elif self._fit_font_px(self.fps_lbl, mid_txt, bold=True, min_px=8.0) > 8.0:
+                txt = mid_txt
+            else:
+                txt = short_txt
         else:
-            self.fps_lbl.setText(f"{frames} FPS")
+            txt = f"{frames} FPS"
+        self.fps_lbl.setText(txt)
         self._fps_color = color
-        self.fps_lbl.setStyleSheet(f"color: {color}; font-size: {self._st_font_px}px; font-weight: 700;")
+        px = self._fit_font_px(self.fps_lbl, txt, bold=True)
+        self.fps_lbl.setStyleSheet(f"color: {color}; font-size: {px}px; font-weight: 700;")
         self.fps_lbl.setToolTip(
             f"Tốc độ khung hình: {frames} FPS | Chế độ: {preset_txt}\n"
             f"Độ trễ nhận + giải mã: {avg_ms:.1f} ms/frame\n"
@@ -3146,9 +3181,10 @@ class FakeRemoteViewer(QMainWindow):
         self._vpn_color = color
         self.vpn_btn.setText(text)
         self.vpn_btn.setToolTip(tooltip)
+        px = self._fit_font_px(self.vpn_btn, text, bold=True)
         self.vpn_btn.setStyleSheet(
             f"QPushButton {{ background: transparent; color: {color}; border: none; "
-            f"padding: 0px 2px; font-size: {self._st_font_px}px; font-weight: 700; text-align: center; }}"
+            f"padding: 0px 1px; font-size: {px}px; font-weight: 700; text-align: center; }}"
             f"QPushButton:hover {{ color: #e2e8f0; }}"
         )
 
@@ -3158,7 +3194,8 @@ class FakeRemoteViewer(QMainWindow):
         self._rrs_color = color
         self.rrs_lbl.setText(text)
         self.rrs_lbl.setToolTip(tooltip)
-        self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: {self._st_font_px}px; font-weight: 600;")
+        px = self._fit_font_px(self.rrs_lbl, text, bold=False)
+        self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: {px}px; font-weight: 600;")
 
     def _apply_fake_info_label(self, text: str, color: str, tooltip: str):
         if not hasattr(self, "fake_info_lbl"):
@@ -3166,7 +3203,8 @@ class FakeRemoteViewer(QMainWindow):
         self._fake_info_color = color
         self.fake_info_lbl.setText(text)
         self.fake_info_lbl.setToolTip(tooltip)
-        self.fake_info_lbl.setStyleSheet(f"color: {color}; font-size: {self._st_font_px}px; font-weight: 700;")
+        px = self._fit_font_px(self.fake_info_lbl, text, bold=True)
+        self.fake_info_lbl.setStyleSheet(f"color: {color}; font-size: {px}px; font-weight: 700;")
 
     def _poll_active_rrs(self, force_vpn: bool = False):
         if self._closing or self._rrs_poll_busy:
