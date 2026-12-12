@@ -49,14 +49,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// skipping the immediate local callback and the subsequent system notification once.
 - (void)setStringFromRemote:(NSString *)text;
 
-/// On iOS 16+, rewrite general pasteboard originator provenance in Manifest.plist to match
-/// the current frontmost app so PBPasteAuthority treats paste as native (zero Allow Paste alert).
-/// Returns YES if pasted was restarted to reload Manifest.plist.
-- (BOOL)spoofOriginatorToFrontmostAppIfNeeded:(BOOL)forceCheck;
-
-/// Diagnostic status string of the last spoof attempt (e.g. "ok:com.apple.mobilesafari" or "err:...").
-@property (atomic, copy, readonly) NSString *lastSpoofStatus;
-
 /// Clipboard change callback (executed on the main thread; text is nil when no plain text).
 @property (atomic, copy, nullable) void (^onChange)(NSString *_Nullable text);
 

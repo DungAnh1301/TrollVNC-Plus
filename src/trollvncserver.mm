@@ -1960,8 +1960,6 @@ NS_INLINE NSString *keysymToString(rfbKeySym ks) {
     return nil;
 }
 
-static std::atomic<bool> gCmdModifierHeld(false);
-
 static void kbdAddEvent(rfbBool down, rfbKeySym keySym, rfbClientPtr cl) {
     (void)cl;
     if (gViewOnly)
@@ -2036,16 +2034,6 @@ static void kbdAddEvent(rfbBool down, rfbKeySym keySym, rfbClientPtr cl) {
     if (!keyStr)
         return;
 
-    if ([keyStr isEqualToString:@"LEFTCOMMAND"] || [keyStr isEqualToString:@"RIGHTCOMMAND"]) {
-        gCmdModifierHeld.store(down ? true : false, std::memory_order_relaxed);
-    } else if (down && gCmdModifierHeld.load(std::memory_order_relaxed) &&
-               ([keyStr isEqualToString:@"v"] || [keyStr isEqualToString:@"V"])) {
-        if ([[ClipboardManager sharedManager] spoofOriginatorToFrontmostAppIfNeeded:YES]) {
-            // Allow launchd a brief moment (~20ms) to reap killed pasted before Safari/TikTok connects
-            usleep(20000);
-        }
-    }
-
     if (down)
         [gen keyDown:keyStr];
     else
@@ -2057,7 +2045,6 @@ static void kbdReleaseAllKeys(rfbClientPtr cl) {
     if (gViewOnly)
         return;
 
-    gCmdModifierHeld.store(false, std::memory_order_relaxed);
     STHIDEventGenerator *gen = [STHIDEventGenerator sharedGenerator];
     [gen releaseEveryKeys];
 }

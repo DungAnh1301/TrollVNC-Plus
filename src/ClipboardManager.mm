@@ -20,12 +20,7 @@
 #endif
 
 #import <UIKit/UIKit.h>
-#import <dlfcn.h>
 #import <notify.h>
-#import <objc/message.h>
-#import <signal.h>
-#import <sys/stat.h>
-#import <sys/sysctl.h>
 
 #import "ClipboardManager.h"
 #import "Logging.h"
@@ -48,15 +43,7 @@ static inline UIPasteboard *tvResolveGeneralPasteboard(BOOL createIfNeeded) {
 @property(nonatomic, assign) NSInteger lastObservedChangeCount;   // last seen changeCount from UIPasteboard
 @property(nonatomic, assign) NSInteger lastLocalSetBaselineCount; // changeCount observed right before a local set
 @property(nonatomic, assign) NSInteger suppressNextCallbacks;     // >0: skip next onChange and one system notify once
-@property(nonatomic, copy) NSString *_Nullable lastSpoofedBundleID;
-@property(nonatomic, assign) NSInteger lastSpoofedChangeCount;
-@property(nonatomic, assign) BOOL remoteContentPendingSpoof;
-@property(atomic, copy, readwrite) NSString *lastSpoofStatus;
 @end
-
-#if !TARGET_IPHONE_SIMULATOR
-static void tvEnsureLayoutMonitorStarted(void);
-#endif
 
 @implementation ClipboardManager
 
@@ -76,10 +63,6 @@ static void tvEnsureLayoutMonitorStarted(void);
         _lastObservedChangeCount = -1;
         _lastLocalSetBaselineCount = -1;
         _suppressNextCallbacks = 0;
-        _lastSpoofedBundleID = nil;
-        _lastSpoofedChangeCount = -1;
-        _remoteContentPendingSpoof = NO;
-        _lastSpoofStatus = @"init";
     }
     return self;
 }
@@ -118,11 +101,6 @@ static void tvEnsureLayoutMonitorStarted(void);
 
     // Initialize baseline change count to avoid spurious first-time callbacks
     dispatch_async(dispatch_get_main_queue(), ^{
-#if !TARGET_IPHONE_SIMULATOR
-        if (@available(iOS 16.0, *)) {
-            tvEnsureLayoutMonitorStarted();
-        }
-#endif
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         self.lastObservedChangeCount = pb.changeCount;
         TVLog("Initial pasteboard changeCount=%ld", (long)self.lastObservedChangeCount);
@@ -191,362 +169,7 @@ static void tvEnsureLayoutMonitorStarted(void);
         pb = tvResolveGeneralPasteboard(YES);
         [pb setItems:@[ @{@"public.utf8-plain-text" : text} ] options:@{}];
     }
-    self.lastSpoofedBundleID = nil;
-    self.lastSpoofedChangeCount = -1;
-    self.remoteContentPendingSpoof = YES;
-    // Proactively align originator metadata to the currently focused app on iOS 16+ so Ctrl+V is 0ms later
-    [self spoofOriginatorToFrontmostAppIfNeeded:NO];
     // Do NOT proactively callback: remote already has the content
-}
-
-#if !TARGET_IPHONE_SIMULATOR
-static NSString *gFBSFrontmostBundleID = nil;
-static id gFBSLayoutMonitor = nil;
-
-static NSString *_Nullable tvExtractFrontmostFromLayout(id layout) {
-    if (!layout || ![layout respondsToSelector:@selector(elements)])
-        return nil;
-    NSArray *elements = ((NSArray *(*)(id, SEL))objc_msgSend)(layout, @selector(elements));
-    NSString *fallback = nil;
-    for (id el in [elements reverseObjectEnumerator]) {
-        BOOL isApp = [el respondsToSelector:@selector(isUIApplicationElement)]
-                         ? ((BOOL (*)(id, SEL))objc_msgSend)(el, @selector(isUIApplicationElement))
-                         : NO;
-        if (!isApp)
-            continue;
-        NSString *bid = [el respondsToSelector:@selector(bundleIdentifier)]
-                            ? ((NSString *(*)(id, SEL))objc_msgSend)(el, @selector(bundleIdentifier))
-                            : nil;
-        if (bid.length == 0 || [bid isEqualToString:@"com.apple.springboard"])
-            continue;
-        NSInteger role = [el respondsToSelector:@selector(layoutRole)]
-                             ? ((NSInteger (*)(id, SEL))objc_msgSend)(el, @selector(layoutRole))
-                             : 0;
-        if (role == 1)
-            return bid;
-        if (!fallback)
-            fallback = bid;
-    }
-    return fallback;
-}
-
-static void tvEnsureLayoutMonitorStarted(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        Class monCls = NSClassFromString(@"FBSDisplayLayoutMonitor");
-        Class cfgCls = NSClassFromString(@"FBSDisplayLayoutMonitorConfiguration");
-        if (monCls && cfgCls &&
-            [cfgCls respondsToSelector:@selector(configurationForDefaultMainDisplayMonitor)] &&
-            [monCls respondsToSelector:@selector(monitorWithConfiguration:)]) {
-            id cfg = ((id (*)(id, SEL))objc_msgSend)(cfgCls, @selector(configurationForDefaultMainDisplayMonitor));
-            if (cfg && [cfg respondsToSelector:@selector(setTransitionHandler:)]) {
-                void (^handler)(id, id, id) = ^(id monitor, id layout, id ctx) {
-                    (void)monitor;
-                    (void)ctx;
-                    NSString *bid = tvExtractFrontmostFromLayout(layout);
-                    if (bid.length > 0) {
-                        @synchronized(monCls) {
-                            gFBSFrontmostBundleID = [bid copy];
-                        }
-                    }
-                };
-                ((void (*)(id, SEL, id))objc_msgSend)(cfg, @selector(setTransitionHandler:), handler);
-            }
-            gFBSLayoutMonitor = ((id (*)(id, SEL, id))objc_msgSend)(monCls, @selector(monitorWithConfiguration:), cfg);
-            if (gFBSLayoutMonitor && [gFBSLayoutMonitor respondsToSelector:@selector(currentLayout)]) {
-                id curLayout = ((id (*)(id, SEL))objc_msgSend)(gFBSLayoutMonitor, @selector(currentLayout));
-                NSString *bid = tvExtractFrontmostFromLayout(curLayout);
-                if (bid.length > 0) {
-                    @synchronized(monCls) {
-                        gFBSFrontmostBundleID = [bid copy];
-                    }
-                }
-            }
-        }
-    });
-}
-
-static NSString *_Nullable tvCopyFrontmostBundleID(void) {
-    // 1. Primary: FrontBoardServices FBSDisplayLayoutMonitor (works reliably on iOS 14-18)
-    tvEnsureLayoutMonitorStarted();
-    if (gFBSLayoutMonitor && [gFBSLayoutMonitor respondsToSelector:@selector(currentLayout)]) {
-        id curLayout = ((id (*)(id, SEL))objc_msgSend)(gFBSLayoutMonitor, @selector(currentLayout));
-        NSString *liveBid = tvExtractFrontmostFromLayout(curLayout);
-        if (liveBid.length > 0) {
-            return liveBid;
-        }
-    }
-    Class monCls = NSClassFromString(@"FBSDisplayLayoutMonitor");
-    if (monCls) {
-        @synchronized(monCls) {
-            if (gFBSFrontmostBundleID.length > 0) {
-                return gFBSFrontmostBundleID;
-            }
-        }
-    }
-
-    // 2. Fallback: SpringBoardServices SBSCopyFrontmostApplicationDisplayIdentifier
-    static CFStringRef (*fnCopyFrontmost)(void) = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        void *h = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices", RTLD_LAZY);
-        if (h) {
-            fnCopyFrontmost = (CFStringRef (*)(void))dlsym(h, "SBSCopyFrontmostApplicationDisplayIdentifier");
-        }
-    });
-    if (!fnCopyFrontmost)
-        return nil;
-    CFStringRef cfBid = fnCopyFrontmost();
-    if (!cfBid)
-        return nil;
-    return (__bridge_transfer NSString *)cfBid;
-}
-
-static void tvRestartPastedDaemon(void) {
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
-    size_t sz = 0;
-    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0)
-        return;
-    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(sz);
-    if (!procs)
-        return;
-    if (sysctl(mib, 4, procs, &sz, NULL, 0) == 0) {
-        size_t count = sz / sizeof(struct kinfo_proc);
-        for (size_t i = 0; i < count; i++) {
-            if (strcmp(procs[i].kp_proc.p_comm, "pasted") == 0) {
-                pid_t pid = procs[i].kp_proc.p_pid;
-                if (pid > 1) {
-                    kill(pid, SIGKILL);
-                }
-            }
-        }
-    }
-    free(procs);
-}
-
-static NSURL *_Nullable tvResolveGeneralManifestURL(Class pbItemCollectionCls, Class pbKeyedUnarchiverCls) {
-    static NSURL *(*fnStorageRoot)(void) = NULL;
-    static NSString *(*fnSHA1)(NSString *) = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        void *h = dlopen("/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard", RTLD_LAZY);
-        if (h) {
-            fnStorageRoot = (NSURL *(*)(void))dlsym(h, "PBStorageRootURL");
-            fnSHA1 = (NSString *(*)(NSString *))dlsym(h, "PBSHA1HashOfString");
-        }
-    });
-    NSMutableArray<NSURL *> *roots = [NSMutableArray array];
-    NSURL *apiRoot = fnStorageRoot ? fnStorageRoot() : nil;
-    if (apiRoot)
-        [roots addObject:apiRoot];
-    NSURL *mobileRoot = [NSURL fileURLWithPath:@"/private/var/mobile/Library/Caches/com.apple.Pasteboard" isDirectory:YES];
-    if (!apiRoot || ![apiRoot.path isEqualToString:mobileRoot.path])
-        [roots addObject:mobileRoot];
-
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (fnSHA1) {
-        NSString *hashDir = fnSHA1(@"com.apple.UIKit.pboard.general");
-        if (hashDir.length > 0) {
-            for (NSURL *rootURL in roots) {
-                NSURL *cand = [[rootURL URLByAppendingPathComponent:hashDir isDirectory:YES]
-                    URLByAppendingPathComponent:@"Manifest.plist"
-                                    isDirectory:NO];
-                if ([fm fileExistsAtPath:cand.path]) {
-                    return cand;
-                }
-            }
-        }
-    }
-    // Fallback: scan subdirectories across candidate roots for the general pasteboard Manifest.plist
-    for (NSURL *rootURL in roots) {
-      NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:rootURL
-                                    includingPropertiesForKeys:@[ NSURLIsDirectoryKey ]
-                                                       options:NSDirectoryEnumerationSkipsHiddenFiles
-                                                         error:nil];
-      for (NSURL *dir in entries) {
-        NSURL *cand = [dir URLByAppendingPathComponent:@"Manifest.plist" isDirectory:NO];
-        if (![fm fileExistsAtPath:cand.path])
-            continue;
-        NSData *raw = [NSData dataWithContentsOfURL:cand];
-        if (!raw)
-            continue;
-        id unarchiver = pbKeyedUnarchiverCls
-                            ? [[pbKeyedUnarchiverCls alloc] initForReadingFromData:raw error:nil]
-                            : [[NSKeyedUnarchiver alloc] initForReadingFromData:raw error:nil];
-        if (!unarchiver)
-            continue;
-        if ([pbItemCollectionCls respondsToSelector:@selector(allowedClassesForSecureCoding)]) {
-            NSSet *allowed = ((NSSet *(*)(id, SEL))objc_msgSend)(pbItemCollectionCls,
-                                                                 @selector(allowedClassesForSecureCoding));
-            if (allowed && [unarchiver respondsToSelector:@selector(setAllowedClasses:)]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(unarchiver, @selector(setAllowedClasses:), allowed);
-            }
-        }
-        id col = [unarchiver decodeObjectOfClass:pbItemCollectionCls forKey:NSKeyedArchiveRootObjectKey];
-        [unarchiver finishDecoding];
-        if (col && [col respondsToSelector:@selector(name)]) {
-            NSString *pbName = ((NSString *(*)(id, SEL))objc_msgSend)(col, @selector(name));
-            if ([pbName isEqualToString:@"com.apple.UIKit.pboard.general"]) {
-                return cand;
-            }
-        }
-      }
-    }
-    return nil;
-}
-#endif
-
-- (BOOL)spoofOriginatorToFrontmostAppIfNeeded:(BOOL)forceCheck {
-#if TARGET_IPHONE_SIMULATOR
-    (void)forceCheck;
-    return NO;
-#else
-    if (@available(iOS 16.0, *)) {
-      @synchronized(self) {
-        // Only rewrite pasteboard provenance when remote content was placed by fakeRemote
-        if (!self.remoteContentPendingSpoof)
-            return NO;
-
-        NSString *frontBid = tvCopyFrontmostBundleID();
-        if (frontBid.length == 0 || [frontBid isEqualToString:@"com.apple.springboard"]) {
-            self.lastSpoofStatus = [NSString stringWithFormat:@"skip:front=%@", frontBid ?: @"nil"];
-            return NO;
-        }
-        // Fast-path: already spoofed to this exact frontmost app
-        if (self.lastSpoofedBundleID && [self.lastSpoofedBundleID isEqualToString:frontBid]) {
-            self.lastSpoofStatus = [NSString stringWithFormat:@"cached:%@", frontBid];
-            return NO;
-        }
-
-        // Ensure Pasteboard.framework is loaded
-        dlopen("/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard", RTLD_LAZY);
-        Class pbItemCollectionCls = NSClassFromString(@"PBItemCollection");
-        Class pbKeyedUnarchiverCls = NSClassFromString(@"PBKeyedUnarchiver");
-        Class lsBundleRecordCls = NSClassFromString(@"LSBundleRecord");
-        if (!pbItemCollectionCls || !lsBundleRecordCls) {
-            self.lastSpoofStatus = @"err:no_classes";
-            return NO;
-        }
-
-        NSURL *manifestURL = tvResolveGeneralManifestURL(pbItemCollectionCls, pbKeyedUnarchiverCls);
-        if (!manifestURL) {
-            self.lastSpoofStatus = @"err:no_manifest";
-            return NO;
-        }
-
-        // Preserve existing file ownership & permissions (pasted runs as mobile uid=501)
-        struct stat st;
-        uid_t origUid = 501;
-        gid_t origGid = 501;
-        mode_t origMode = 0644;
-        if (stat(manifestURL.path.fileSystemRepresentation, &st) == 0) {
-            origUid = st.st_uid;
-            origGid = st.st_gid;
-            origMode = st.st_mode & 0777;
-        }
-
-        NSData *raw = [NSData dataWithContentsOfURL:manifestURL];
-        if (!raw)
-            return NO;
-
-        NSError *err = nil;
-        NSKeyedUnarchiver *unarchiver =
-            pbKeyedUnarchiverCls
-                ? (NSKeyedUnarchiver *)[[pbKeyedUnarchiverCls alloc] initForReadingFromData:raw error:&err]
-                : [[NSKeyedUnarchiver alloc] initForReadingFromData:raw error:&err];
-        if (!unarchiver)
-            return NO;
-
-        [unarchiver setDecodingFailurePolicy:NSDecodingFailurePolicySetErrorAndReturn];
-        if ([pbItemCollectionCls respondsToSelector:@selector(allowedClassesForSecureCoding)]) {
-            NSSet *allowed = ((NSSet *(*)(id, SEL))objc_msgSend)(pbItemCollectionCls,
-                                                                 @selector(allowedClassesForSecureCoding));
-            if (allowed && [unarchiver respondsToSelector:@selector(setAllowedClasses:)]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(unarchiver, @selector(setAllowedClasses:), allowed);
-            }
-        }
-        id col = [unarchiver decodeObjectOfClass:pbItemCollectionCls forKey:NSKeyedArchiveRootObjectKey];
-        [unarchiver finishDecoding];
-        if (!col) {
-            self.lastSpoofStatus = [NSString stringWithFormat:@"err:decode:%@", unarchiver.error.localizedDescription ?: @"nil"];
-            return NO;
-        }
-
-        // Look up LSBundleRecord for frontmost app to get exact persistentIdentifier, teamID, localizedName
-        SEL selRec = @selector(bundleRecordWithBundleIdentifier:allowPlaceholder:error:);
-        if (![lsBundleRecordCls respondsToSelector:selRec]) {
-            self.lastSpoofStatus = @"err:no_ls_sel";
-            return NO;
-        }
-        NSError *lsErr = nil;
-        id rec = ((id (*)(id, SEL, NSString *, BOOL, NSError **))objc_msgSend)(
-            lsBundleRecordCls, selRec, frontBid, NO, &lsErr);
-        if (!rec) {
-            self.lastSpoofStatus = [NSString stringWithFormat:@"err:ls:%@:%@", frontBid, lsErr.localizedDescription ?: @"nil"];
-            return NO;
-        }
-
-        NSData *persistID = [rec respondsToSelector:@selector(persistentIdentifier)]
-                                ? ((NSData *(*)(id, SEL))objc_msgSend)(rec, @selector(persistentIdentifier))
-                                : nil;
-        NSString *teamID = [rec respondsToSelector:@selector(teamIdentifier)]
-                               ? ((NSString *(*)(id, SEL))objc_msgSend)(rec, @selector(teamIdentifier))
-                               : nil;
-        NSString *locName = [rec respondsToSelector:@selector(localizedName)]
-                                ? ((NSString *(*)(id, SEL))objc_msgSend)(rec, @selector(localizedName))
-                                : nil;
-
-        // Check if Manifest.plist already has matching provenance
-        NSString *curBid = [col respondsToSelector:@selector(originatorBundleID)]
-                               ? ((NSString *(*)(id, SEL))objc_msgSend)(col, @selector(originatorBundleID))
-                               : nil;
-        NSData *curPid = [col respondsToSelector:@selector(originatorPersistentID)]
-                             ? ((NSData *(*)(id, SEL))objc_msgSend)(col, @selector(originatorPersistentID))
-                             : nil;
-        if ([curBid isEqualToString:frontBid] &&
-            ((!persistID && !curPid) || (persistID && curPid && [curPid isEqualToData:persistID]))) {
-            self.lastSpoofedBundleID = frontBid;
-            return NO;
-        }
-
-        if (persistID && [col respondsToSelector:@selector(setOriginatorPersistentID:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(col, @selector(setOriginatorPersistentID:), persistID);
-        }
-        if ([col respondsToSelector:@selector(setOriginatorBundleID:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(col, @selector(setOriginatorBundleID:), frontBid);
-        }
-        if (teamID && [col respondsToSelector:@selector(setOriginatorTeamID:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(col, @selector(setOriginatorTeamID:), teamID);
-        }
-        if (locName && [col respondsToSelector:@selector(setOriginatorLocalizedName:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(col, @selector(setOriginatorLocalizedName:), locName);
-        }
-
-        NSError *archErr = nil;
-        NSData *updated = [NSKeyedArchiver archivedDataWithRootObject:col requiringSecureCoding:YES error:&archErr];
-        if (!updated || archErr) {
-            self.lastSpoofStatus = [NSString stringWithFormat:@"err:archive:%@", archErr.localizedDescription ?: @"nil"];
-            return NO;
-        }
-
-        if (![updated writeToURL:manifestURL atomically:YES]) {
-            self.lastSpoofStatus = [NSString stringWithFormat:@"err:write:%@", manifestURL.path];
-            return NO;
-        }
-
-        chown(manifestURL.path.fileSystemRepresentation, origUid, origGid);
-        chmod(manifestURL.path.fileSystemRepresentation, origMode);
-
-        // Restart pasted so it reloads Manifest.plist with the new native originator on next paste
-        tvRestartPastedDaemon();
-        self.lastSpoofedBundleID = frontBid;
-        self.lastSpoofStatus = [NSString stringWithFormat:@"ok:%@", frontBid];
-        TVLog("Spoofed pasteboard originator to %@ for native paste", frontBid);
-        return YES;
-      }
-    }
-    return NO;
-#endif
 }
 
 #pragma mark - Internal
@@ -609,12 +232,6 @@ static NSURL *_Nullable tvResolveGeneralManifestURL(Class pbItemCollectionCls, C
 
     // Clear lastSetValue to avoid holding references
     self.lastSetValue = nil;
-    if (!local) {
-        @synchronized(self) {
-            self.remoteContentPendingSpoof = NO;
-            self.lastSpoofedBundleID = nil;
-        }
-    }
 
     void (^cb)(NSString *_Nullable) = self.onChange;
     if (cb) {

@@ -693,8 +693,7 @@ static void handleSetClipboard(int fd,
         dispatch_semaphore_signal(sem);
     });
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
-    NSString *spoofStatus = [[ClipboardManager sharedManager] lastSpoofStatus] ?: @"none";
-    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"length" : @(text.length), @"changeCount" : @(finalCC), @"spoof" : spoofStatus});
+    sendJSONResponse(fd, 200, @"OK", @{@"ok" : @YES, @"length" : @(text.length), @"changeCount" : @(finalCC)});
 }
 
 static void handleUpload(int fd,
