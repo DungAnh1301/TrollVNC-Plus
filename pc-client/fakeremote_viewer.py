@@ -1627,6 +1627,7 @@ class FakeRemoteViewer(QMainWindow):
     reconnect_ready = Signal(dict)
     rrs_updated = Signal(str, str, str)
     vpn_updated = Signal(str, str, str, bool)
+    fake_info_updated = Signal(str, str, str)
     wake_scan_ready = Signal()
     vpn_recheck_ready = Signal()
 
@@ -1744,6 +1745,7 @@ class FakeRemoteViewer(QMainWindow):
         # Poll active FakeInfo RRS + VPN location from iPhone every 3s
         self.rrs_updated.connect(self._apply_rrs_label)
         self.vpn_updated.connect(self._apply_vpn_badge)
+        self.fake_info_updated.connect(self._apply_fake_info_label)
         self.wake_scan_ready.connect(self.scan_devices)
         self.vpn_recheck_ready.connect(lambda: QTimer.singleShot(1600, self._poll_active_rrs))
         self._rrs_timer = QTimer(self)
@@ -2110,15 +2112,52 @@ class FakeRemoteViewer(QMainWindow):
 
         root.addWidget(self.tb_widget)
 
-        # --- 3-Part Status Strip (22px): [3/8 Stats / Upload %] | [2/8 VPN] | [3/8 RRS] ---
+        # --- Dual-Row Top Status Deck (38px = 19px FakeInfo Profile + 19px Stream/Upload & VPN) ---
         self.st_widget = QWidget()
-        self.st_widget.setFixedHeight(22)
-        self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
-        st = QHBoxLayout(self.st_widget)
-        st.setContentsMargins(6, 2, 6, 2)
-        st.setSpacing(6)
+        self.st_widget.setFixedHeight(38)
+        self.st_widget.setStyleSheet("background-color: #0b0f19;")
+        st_outer = QVBoxLayout(self.st_widget)
+        st_outer.setContentsMargins(0, 0, 0, 0)
+        st_outer.setSpacing(0)
 
-        # Part 1 (1/3): Connection dot + FPS·ms·Mbps (swaps to full-column Progress % while uploading)
+        # Tier 1 (19px): FakeInfo Profile — [RRS Name (flex)] | [Fake Model · iOS (auto-fit)]
+        tier1 = QWidget()
+        tier1.setFixedHeight(19)
+        tier1.setStyleSheet("background-color: #0f172a; border-bottom: 1px solid #1e293b;")
+        t1 = QHBoxLayout(tier1)
+        t1.setContentsMargins(6, 1, 6, 1)
+        t1.setSpacing(5)
+
+        self.rrs_lbl = QLabel("—")
+        self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+        self.rrs_lbl.setMinimumWidth(0)
+        self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.rrs_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.rrs_lbl.setToolTip("Tên RRS đang chạy trên iPhone")
+        t1.addWidget(self.rrs_lbl, 1)
+
+        t1_div = QFrame()
+        t1_div.setFrameShape(QFrame.VLine)
+        t1_div.setFixedWidth(1)
+        t1_div.setStyleSheet("background-color: #1e293b; border: none;")
+        t1.addWidget(t1_div)
+
+        self.fake_info_lbl = QLabel("—")
+        self.fake_info_lbl.setStyleSheet("color: #64748b; font-size: 10.5px; font-weight: 700;")
+        self.fake_info_lbl.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.fake_info_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
+        self.fake_info_lbl.setToolTip("Model iPhone & phiên bản iOS đang fake (FakeInfo)")
+        t1.addWidget(self.fake_info_lbl)
+        st_outer.addWidget(tier1)
+
+        # Tier 2 (19px): Stream / Upload % (flex) + [LOG badge] | [VPN (auto-fit)]
+        tier2 = QWidget()
+        tier2.setFixedHeight(19)
+        tier2.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
+        t2 = QHBoxLayout(tier2)
+        t2.setContentsMargins(6, 1, 6, 1)
+        t2.setSpacing(5)
+
         left_st = QWidget()
         left_st.setStyleSheet("background: transparent; border: none;")
         left_st.setMinimumWidth(0)
@@ -2140,7 +2179,7 @@ class FakeRemoteViewer(QMainWindow):
         left_lay.addWidget(self.fps_lbl, 1)
 
         self.progress = QProgressBar()
-        self.progress.setFixedHeight(15)
+        self.progress.setFixedHeight(14)
         self.progress.setMinimumWidth(0)
         self.progress.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.progress.setFormat("Đang gửi... %p%")
@@ -2148,58 +2187,43 @@ class FakeRemoteViewer(QMainWindow):
         self.progress.hide()
         left_lay.addWidget(self.progress, 1)
 
-        st.addWidget(left_st, 3)
-
-        self.vpn_div = QFrame()
-        self.vpn_div.setFrameShape(QFrame.VLine)
-        self.vpn_div.setFixedWidth(1)
-        self.vpn_div.setStyleSheet("background-color: #1e293b; border: none;")
-        st.addWidget(self.vpn_div)
-
-        # Part 2 (2/8): Live VPN Country + City (always visible, clickable to refresh IP)
-        self.vpn_btn = QPushButton("🛡️ —")
-        self.vpn_btn.setFocusPolicy(Qt.NoFocus)
-        self.vpn_btn.setCursor(Qt.PointingHandCursor)
-        self.vpn_btn.setFixedHeight(18)
-        self.vpn_btn.setMinimumWidth(0)
-        self.vpn_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.vpn_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #64748b; border: none; "
-            "padding: 0px 2px; font-size: 11px; font-weight: 700; text-align: center; }"
-            "QPushButton:hover { color: #e2e8f0; }"
-        )
-        self.vpn_btn.setToolTip("Vị trí VPN trên iPhone — Bấm để Check IP lại ngay")
-        self.vpn_btn.clicked.connect(lambda: self._poll_active_rrs(force_vpn=True))
-        st.addWidget(self.vpn_btn, 2)
-
-        st_div = QFrame()
-        st_div.setFrameShape(QFrame.VLine)
-        st_div.setFixedWidth(1)
-        st_div.setStyleSheet("background-color: #1e293b; border: none;")
-        st.addWidget(st_div)
-
-        # Part 3 (3/8): Active RRS Name
-        self.rrs_lbl = QLabel("—")
-        self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
-        self.rrs_lbl.setMinimumWidth(0)
-        self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.rrs_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
-        self.rrs_lbl.setToolTip("Tên RRS đang chạy trên iPhone")
-        st.addWidget(self.rrs_lbl, 3)
+        t2.addWidget(left_st, 1)
 
         self.fake_badge = QPushButton("LOG: OFF")
         self.fake_badge.setFocusPolicy(Qt.NoFocus)
         self.fake_badge.setCursor(Qt.PointingHandCursor)
-        self.fake_badge.setFixedHeight(16)
+        self.fake_badge.setFixedHeight(15)
         self.fake_badge.setStyleSheet(
             "QPushButton { background-color: #161f30; color: #64748b; border: 1px solid #1f2937; "
-            "border-radius: 4px; padding: 0px 6px; font-size: 10px; font-weight: 700; }"
+            "border-radius: 4px; padding: 0px 5px; font-size: 10px; font-weight: 700; }"
             "QPushButton:hover { border-color: #38bdf8; }"
         )
         self.fake_badge.setToolTip("Bấm để mở cửa sổ xem FakeInfo Syslog")
         self.fake_badge.clicked.connect(self.open_syslog_dialog)
         self.fake_badge.hide()
-        st.addWidget(self.fake_badge)
+        t2.addWidget(self.fake_badge)
+
+        self.vpn_div = QFrame()
+        self.vpn_div.setFrameShape(QFrame.VLine)
+        self.vpn_div.setFixedWidth(1)
+        self.vpn_div.setStyleSheet("background-color: #1e293b; border: none;")
+        t2.addWidget(self.vpn_div)
+
+        self.vpn_btn = QPushButton("🛡️ —")
+        self.vpn_btn.setFocusPolicy(Qt.NoFocus)
+        self.vpn_btn.setCursor(Qt.PointingHandCursor)
+        self.vpn_btn.setFixedHeight(16)
+        self.vpn_btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.vpn_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #64748b; border: none; "
+            "padding: 0px 2px; font-size: 11px; font-weight: 700; text-align: right; }"
+            "QPushButton:hover { color: #e2e8f0; }"
+        )
+        self.vpn_btn.setToolTip("Vị trí VPN trên iPhone — Bấm để Check IP lại ngay")
+        self.vpn_btn.clicked.connect(lambda: self._poll_active_rrs(force_vpn=True))
+        t2.addWidget(self.vpn_btn)
+        st_outer.addWidget(tier2)
+
         root.addWidget(self.st_widget)
 
         # --- Native Single-Process Qt6 VNC Viewport (zero vnc_core.exe, zero minimize black-screen bugs) ---
@@ -3005,6 +3029,7 @@ class FakeRemoteViewer(QMainWindow):
         self.status_lbl.setToolTip("Mất kết nối — đang chờ tự nối lại...")
         self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
         self._apply_rrs_label("—", "#64748b", "Chưa kết nối iPhone")
+        self._apply_fake_info_label("—", "#64748b", "Chưa kết nối iPhone")
         self._apply_vpn_badge("", "#64748b", "", False)
 
     @staticmethod
@@ -3058,6 +3083,13 @@ class FakeRemoteViewer(QMainWindow):
         self.rrs_lbl.setToolTip(tooltip)
         self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
 
+    def _apply_fake_info_label(self, text: str, color: str, tooltip: str):
+        if not hasattr(self, "fake_info_lbl"):
+            return
+        self.fake_info_lbl.setText(text)
+        self.fake_info_lbl.setToolTip(tooltip)
+        self.fake_info_lbl.setStyleSheet(f"color: {color}; font-size: 10.5px; font-weight: 700;")
+
     def _poll_active_rrs(self, force_vpn: bool = False):
         if self._closing or self._rrs_poll_busy:
             return
@@ -3087,6 +3119,24 @@ class FakeRemoteViewer(QMainWindow):
                         self.rrs_updated.emit(f"🟢 {disp}", "#34d399", tip)
                     else:
                         self.rrs_updated.emit("⚪ Máy mới", "#94a3b8", "Đang chạy máy mới (chưa restore RRS)")
+
+                    fake_sale = str(data.get("fakeSaleName") or "").strip()
+                    fake_model = str(data.get("fakeModel") or "").strip()
+                    fake_ver = str(data.get("fakeVersion") or "").strip()
+                    if fake_sale or fake_model or fake_ver:
+                        m_disp = fake_sale or fake_model
+                        if m_disp and fake_ver:
+                            fi_txt = f"{m_disp} · {fake_ver}"
+                        else:
+                            fi_txt = m_disp or f"iOS {fake_ver}"
+                        fi_tip = (
+                            f"Thông số máy đang Fake (FakeInfo):\n"
+                            f"Model: {fake_sale or '—'} ({fake_model or '—'})\n"
+                            f"iOS: {fake_ver or '—'}"
+                        )
+                        self.fake_info_updated.emit(fi_txt, "#93c5fd", fi_tip)
+                    else:
+                        self.fake_info_updated.emit("—", "#64748b", "Chưa có thông số FakeInfo (hoặc cần cập nhật fakeRemote trên iPhone)")
 
                     if "vpnOn" in data:
                         vpn_on = bool(data.get("vpnOn"))
@@ -3126,6 +3176,7 @@ class FakeRemoteViewer(QMainWindow):
                         "#f59e0b",
                         "Cài bản fakeRemote.tipa mới trên iPhone để tự động hiện tên RRS đang chạy",
                     )
+                    self.fake_info_updated.emit("—", "#64748b", "Cần cập nhật fakeRemote trên iPhone")
                     self.vpn_updated.emit("", "#64748b", "", False)
             except Exception:
                 pass

@@ -438,10 +438,25 @@ static void handleGetRRS(int fd, NSDictionary<NSString *, NSString *> *query) {
     NSString *plistPath = @"/private/var/mobile/Library/Preferences/com.ienthach.XoaInfoConfig.plist";
     NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:plistPath];
     NSString *lastRRS = @"";
+    NSString *fakeSaleName = @"";
+    NSString *fakeModel = @"";
+    NSString *fakeVersion = @"";
     if ([cfg isKindOfClass:[NSDictionary class]]) {
         id val = cfg[@"LastRestoreRRS"];
         if ([val isKindOfClass:[NSString class]]) {
             lastRRS = [val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        id sn = cfg[@"fakeSaleName"];
+        if ([sn isKindOfClass:[NSString class]]) {
+            fakeSaleName = [sn stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        id fm = cfg[@"fakeModel"];
+        if ([fm isKindOfClass:[NSString class]]) {
+            fakeModel = [fm stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        id fv = cfg[@"fakeVersion"];
+        if ([fv isKindOfClass:[NSString class]]) {
+            fakeVersion = [fv stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         }
     }
     NSString *noteName = @"";
@@ -468,6 +483,9 @@ static void handleGetRRS(int fd, NSDictionary<NSString *, NSString *> *query) {
         @"rrsId" : lastRRS,
         @"rrsName" : noteName,
         @"display" : display,
+        @"fakeSaleName" : fakeSaleName,
+        @"fakeModel" : fakeModel,
+        @"fakeVersion" : fakeVersion,
         @"vpnOn" : @(vpnIfIP.length > 0),
         @"vpnIfIp" : vpnIfIP ?: @"",
         @"vpnIp" : gVpnPubIP ?: @"",
