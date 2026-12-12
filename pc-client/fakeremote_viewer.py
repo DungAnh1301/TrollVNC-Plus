@@ -6,12 +6,15 @@ import time
 import queue
 import struct
 import socket
+import shutil
 import ctypes
+import zipfile
 import tempfile
 import threading
 import ctypes.wintypes as wt
 import subprocess
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -976,6 +979,178 @@ class DropOverlay(QWidget):
             self.files_dropped.emit(paths)
 
 
+UPDATE_RELEASE_API = "https://api.github.com/repos/DungAnh1301/TrollVNC-Plus/releases/tags/v1.4.0"
+UPDATE_ASSET_NAME = "fakeRemote_Windows_v1.4.0.zip"
+UPDATE_STAMP_FILE = ".update_stamp.json"
+
+
+class AutoUpdateWorker(QThread):
+    """Silent GitHub Release auto-updater for frozen Windows fakeRemote.exe."""
+
+    progress_signal = Signal(int)
+    status_signal = Signal(str)
+    ready_to_apply = Signal(str, str)  # (bat_path, stage_root)
+    finished_info = Signal(bool, str)  # (ok, message)
+
+    def __init__(self, manual: bool = False, parent=None):
+        super().__init__(parent)
+        self.manual = manual
+
+    def run(self):
+        frozen = bool(getattr(sys, "frozen", False))
+        if not frozen and not self.manual:
+            return
+        app_dir = Path(sys.executable).resolve().parent if frozen else Path(__file__).resolve().parent
+        stamp_path = app_dir / UPDATE_STAMP_FILE
+
+        try:
+            r = requests.get(
+                UPDATE_RELEASE_API,
+                headers={"User-Agent": "fakeRemote-Updater", "Accept": "application/vnd.github+json"},
+                timeout=6,
+            )
+            if r.status_code != 200:
+                if self.manual:
+                    self.finished_info.emit(False, f"Không kiểm tra được cập nhật (HTTP {r.status_code})")
+                return
+            rel = r.json()
+            assets = rel.get("assets") or []
+            target_asset = None
+            for a in assets:
+                if a.get("name") == UPDATE_ASSET_NAME:
+                    target_asset = a
+                    break
+            if not target_asset:
+                if self.manual:
+                    self.finished_info.emit(False, "Không tìm thấy gói cập nhật trên GitHub")
+                return
+
+            remote_updated = str(target_asset.get("updated_at") or "")
+            remote_size = int(target_asset.get("size") or 0)
+            dl_url = str(target_asset.get("browser_download_url") or "")
+            if not dl_url or not remote_updated:
+                return
+
+            # 1. Exact stamp check (zero update-loop guarantee)
+            if stamp_path.is_file():
+                try:
+                    st = json.loads(stamp_path.read_text(encoding="utf-8"))
+                    if st.get("updated_at") == remote_updated and int(st.get("size", 0)) == remote_size:
+                        if self.manual:
+                            self.finished_info.emit(True, "Bạn đang dùng bản fakeRemote mới nhất!")
+                        return
+                except Exception:
+                    pass
+            elif frozen:
+                # First run of a freshly downloaded manual zip: compare remote updated_at vs local exe mtime
+                try:
+                    remote_ts = datetime.fromisoformat(remote_updated.replace("Z", "+00:00")).timestamp()
+                    exe_mtime = os.path.getmtime(sys.executable)
+                    if remote_ts <= exe_mtime + 180:
+                        try:
+                            stamp_path.write_text(
+                                json.dumps({"updated_at": remote_updated, "size": remote_size}),
+                                encoding="utf-8",
+                            )
+                        except OSError:
+                            pass
+                        if self.manual:
+                            self.finished_info.emit(True, "Bạn đang dùng bản fakeRemote mới nhất!")
+                        return
+                except Exception:
+                    pass
+
+            if not frozen:
+                self.finished_info.emit(True, f"Có bản mới trên GitHub ({remote_updated[:19].replace('T', ' ')} UTC) — chế độ dev bỏ qua ghi đè.")
+                return
+
+            # 2. Download zip into temp staging folder
+            self.status_signal.emit("Có bản mới — đang tải cập nhật...")
+            upd_root = Path(tempfile.gettempdir()) / "fakeRemote_auto_update"
+            try:
+                if upd_root.exists():
+                    shutil.rmtree(upd_root, ignore_errors=True)
+                upd_root.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                if self.manual:
+                    self.finished_info.emit(False, f"Không tạo được thư mục tạm: {e}")
+                return
+
+            zip_file = upd_root / "update.zip"
+            got = 0
+            with requests.get(dl_url, stream=True, timeout=(10, 180), headers={"User-Agent": "fakeRemote-Updater"}) as dr:
+                dr.raise_for_status()
+                total = int(dr.headers.get("Content-Length") or remote_size or 0)
+                with open(zip_file, "wb") as f:
+                    for chunk in dr.iter_content(chunk_size=262144):
+                        if chunk:
+                            f.write(chunk)
+                            got += len(chunk)
+                            if total > 0:
+                                self.progress_signal.emit(min(99, int(got * 100 / total)))
+
+            if remote_size > 0 and got < remote_size:
+                if self.manual:
+                    self.finished_info.emit(False, "Tải cập nhật chưa đủ dung lượng — đã hủy an toàn.")
+                return
+
+            # 3. Extract and verify integrity (fakeRemote.exe + _internal)
+            self.status_signal.emit("Đang giải nén bản cập nhật...")
+            stage_dir = upd_root / "stage"
+            with zipfile.ZipFile(zip_file, "r") as zf:
+                zf.extractall(stage_dir)
+
+            stage_root = stage_dir / "fakeRemote"
+            if not (stage_root / "fakeRemote.exe").is_file():
+                stage_root = stage_dir
+            if not (stage_root / "fakeRemote.exe").is_file() or not (stage_root / "_internal").is_dir():
+                if self.manual:
+                    self.finished_info.emit(False, "Gói zip không hợp lệ — đã hủy an toàn.")
+                return
+
+            # Write update stamp into staged folder so the relaunched app knows it is up to date
+            (stage_root / UPDATE_STAMP_FILE).write_text(
+                json.dumps({"updated_at": remote_updated, "size": remote_size}, indent=2),
+                encoding="utf-8",
+            )
+
+            # 4. Generate silent Windows updater batch script (wait for PID -> robocopy -> relaunch -> cleanup)
+            bat_path = upd_root / "apply_update.bat"
+            bat_content = (
+                "@echo off\r\n"
+                "setlocal\r\n"
+                "set \"PID=%~1\"\r\n"
+                "set \"SRC=%~2\"\r\n"
+                "set \"DST=%~3\"\r\n"
+                "set \"EXE=%~4\"\r\n"
+                "set /a TRIES=0\r\n"
+                ":waitloop\r\n"
+                "tasklist /FI \"PID eq %PID%\" 2>NUL | find /I \"%PID%\" >NUL\r\n"
+                "if not errorlevel 1 (\r\n"
+                "    set /a TRIES+=1\r\n"
+                "    if %TRIES% GEQ 20 goto forcekill\r\n"
+                "    timeout /t 1 /nobreak >NUL\r\n"
+                "    goto waitloop\r\n"
+                ")\r\n"
+                "goto docopy\r\n"
+                ":forcekill\r\n"
+                "taskkill /PID %PID% /F >NUL 2>&1\r\n"
+                "timeout /t 1 /nobreak >NUL\r\n"
+                ":docopy\r\n"
+                "timeout /t 1 /nobreak >NUL\r\n"
+                "robocopy \"%SRC%\" \"%DST%\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP >NUL\r\n"
+                "start \"\" /D \"%DST%\" \"%EXE%\"\r\n"
+                "timeout /t 2 /nobreak >NUL\r\n"
+                "rmdir /S /Q \"%~dp0\" >NUL 2>&1\r\n"
+            )
+            bat_path.write_text(bat_content, encoding="utf-8")
+            self.progress_signal.emit(100)
+            self.ready_to_apply.emit(str(bat_path), str(stage_root))
+        except Exception as e:
+            if self.manual:
+                self.finished_info.emit(False, f"Lỗi kiểm tra cập nhật: {e}")
+
+
 class SetupDialog(QDialog):
     """Compact popup dialog for Album, FFmpeg, Ports, and iPhone Photos/Files browser."""
 
@@ -1136,6 +1311,15 @@ class SetupDialog(QDialog):
         r3.addStretch()
         cfg.addLayout(r3)
 
+        r_upd = QHBoxLayout()
+        self.auto_update_chk = QCheckBox("Tự động cập nhật bản mới khi mở app")
+        self.auto_update_chk.setChecked(parent.auto_update)
+        r_upd.addWidget(self.auto_update_chk, 1)
+        chk_upd_btn = QPushButton("Kiểm tra cập nhật")
+        chk_upd_btn.clicked.connect(self._check_update_now)
+        r_upd.addWidget(chk_upd_btn)
+        cfg.addLayout(r_upd)
+
         save_btn = QPushButton("Lưu cài đặt")
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self._save_settings)
@@ -1211,10 +1395,15 @@ class SetupDialog(QDialog):
             self.capcut_dir_edit.setText(picked)
             self.capcut_scan_lbl.hide()
 
+    def _check_update_now(self):
+        self.viewer.start_auto_update(manual=True)
+        self.accept()
+
     def _save_settings(self):
         self.viewer.upload_target = self.target_combo.currentData()
         self.viewer.upload_album = self.album_combo.currentText().strip()
         self.viewer.auto_convert_video = self.ffmpeg_chk.isChecked()
+        self.viewer.auto_update = self.auto_update_chk.isChecked()
         self.viewer.h264_bitrate_kbps = int(self.quality_combo.currentData() or 12000)
         self.viewer.viewport.set_h264_bitrate(self.viewer.h264_bitrate_kbps)
         self.viewer.max_fps = int(self.fps_combo.currentData() or 0)
@@ -1455,6 +1644,8 @@ class FakeRemoteViewer(QMainWindow):
         self.upload_target = "auto"
         self.upload_album = "PC Transfers"
         self.auto_convert_video = find_ffmpeg() is not None
+        self.auto_update = True
+        self._update_worker: AutoUpdateWorker | None = None
         self.capcut_auto_send = False
         self.capcut_watch_dir = _default_capcut_dir()
         self.capcut_include_subfolders = True
@@ -1573,6 +1764,9 @@ class FakeRemoteViewer(QMainWindow):
         self._status_reset_timer.setSingleShot(True)
         self._status_reset_timer.timeout.connect(self._reset_status_to_dot)
 
+        # Silent auto-update check 4s after launch (only in frozen .exe when enabled)
+        QTimer.singleShot(4000, lambda: self.start_auto_update(manual=False) if self.auto_update else None)
+
         self.scan_devices()
 
     def _load_config(self):
@@ -1584,6 +1778,7 @@ class FakeRemoteViewer(QMainWindow):
             self.upload_target = data.get("upload_target", self.upload_target)
             self.upload_album = data.get("upload_album", self.upload_album)
             self.auto_convert_video = bool(data.get("auto_convert_video", self.auto_convert_video))
+            self.auto_update = bool(data.get("auto_update", True))
             self.vnc_port = int(data.get("vnc_port", self.vnc_port))
             self.media_port = int(data.get("media_port", self.media_port))
             uq = int(data.get("usb_jpeg_quality", self.usb_jpeg_quality) or 7)
@@ -1627,6 +1822,7 @@ class FakeRemoteViewer(QMainWindow):
             "upload_target": self.upload_target,
             "upload_album": self.upload_album,
             "auto_convert_video": self.auto_convert_video,
+            "auto_update": self.auto_update,
             "vnc_port": self.vnc_port,
             "media_port": self.media_port,
             "usb_jpeg_quality": self.usb_jpeg_quality,
@@ -2391,6 +2587,58 @@ class FakeRemoteViewer(QMainWindow):
     def _schedule_status_reset(self, ms: int = 12000):
         if hasattr(self, "_status_reset_timer"):
             self._status_reset_timer.start(ms)
+
+    def start_auto_update(self, manual: bool = False):
+        if self._closing:
+            return
+        if self._update_worker and self._update_worker.isRunning():
+            return
+        if not manual and not getattr(sys, "frozen", False):
+            return
+        if manual:
+            self.add_log("[Update] Đang kiểm tra bản cập nhật mới trên GitHub...")
+        w = AutoUpdateWorker(manual=manual, parent=self)
+        w.status_signal.connect(lambda msg: (self.add_log(f"[Update] {msg}"), self._set_progress_visible(True, "Cập nhật... %p%")))
+        w.progress_signal.connect(self.progress.setValue)
+        w.ready_to_apply.connect(self._apply_pending_update)
+        w.finished_info.connect(self._on_update_finished_info)
+        self._update_worker = w
+        w.start()
+
+    def _on_update_finished_info(self, ok: bool, msg: str):
+        self._set_progress_visible(False)
+        self.add_log(f"[Update] {msg}")
+        self.status_lbl.setStyleSheet(
+            "color: #3fb950; font-size: 11px; font-weight: 600;" if ok else "color: #f59e0b; font-size: 11px; font-weight: 600;"
+        )
+        self._schedule_status_reset(10000)
+
+    def _apply_pending_update(self, bat_path: str, stage_root: str):
+        """Launch detached updater script and quit cleanly so the new build replaces the running .exe."""
+        if not getattr(sys, "frozen", False):
+            return
+        exe_path = str(Path(sys.executable).resolve())
+        dst_dir = str(Path(sys.executable).resolve().parent)
+        self.add_log("[Update] Đã tải xong bản mới — đang tự khởi động lại để cập nhật...")
+        self._closing = True
+        self._remember_window_geometry()
+        self._unregister_global_hotkeys()
+        self._capcut_watcher.stop()
+        self.viewport.disconnect_vnc()
+        self._clear_usb_forwarders()
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        try:
+            subprocess.Popen(
+                ["cmd.exe", "/c", bat_path, str(os.getpid()), stage_root, dst_dir, exe_path],
+                creationflags=flags,
+                close_fds=True,
+            )
+        except Exception as e:
+            self._closing = False
+            self._set_progress_visible(False)
+            self.add_log(f"[Update] Không chạy được script cập nhật: {e}")
+            return
+        QApplication.quit()
 
     def _reset_status_to_dot(self):
         if self._closing or not hasattr(self, "status_lbl"):
