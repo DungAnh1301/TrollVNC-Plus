@@ -979,13 +979,12 @@ class DropOverlay(QWidget):
             self.files_dropped.emit(paths)
 
 
-UPDATE_RELEASE_API = "https://api.github.com/repos/DungAnh1301/TrollVNC-Plus/releases/tags/v1.4.0"
-UPDATE_ASSET_NAME = "fakeRemote_Windows_v1.4.0.zip"
+UPDATE_RELEASE_API = "https://api.github.com/repos/DungAnh1301/TrollVNC-Plus/releases/latest"
 UPDATE_STAMP_FILE = ".update_stamp.json"
 
 
 class AutoUpdateWorker(QThread):
-    """Silent GitHub Release auto-updater for frozen Windows fakeRemote.exe."""
+    """Silent GitHub Release (Latest) auto-updater for frozen Windows fakeRemote.exe."""
 
     progress_signal = Signal(int)
     status_signal = Signal(str)
@@ -1014,15 +1013,17 @@ class AutoUpdateWorker(QThread):
                     self.finished_info.emit(False, f"Không kiểm tra được cập nhật (HTTP {r.status_code})")
                 return
             rel = r.json()
+            tag_name = str(rel.get("tag_name") or "")
             assets = rel.get("assets") or []
             target_asset = None
             for a in assets:
-                if a.get("name") == UPDATE_ASSET_NAME:
+                aname = str(a.get("name") or "")
+                if aname.startswith("fakeRemote_Windows") and aname.endswith(".zip"):
                     target_asset = a
                     break
             if not target_asset:
                 if self.manual:
-                    self.finished_info.emit(False, "Không tìm thấy gói cập nhật trên GitHub")
+                    self.finished_info.emit(False, "Không tìm thấy gói Windows (.zip) trên bản Latest")
                 return
 
             remote_updated = str(target_asset.get("updated_at") or "")
@@ -1035,9 +1036,13 @@ class AutoUpdateWorker(QThread):
             if stamp_path.is_file():
                 try:
                     st = json.loads(stamp_path.read_text(encoding="utf-8"))
-                    if st.get("updated_at") == remote_updated and int(st.get("size", 0)) == remote_size:
+                    if (
+                        st.get("tag") == tag_name
+                        and st.get("updated_at") == remote_updated
+                        and int(st.get("size", 0)) == remote_size
+                    ):
                         if self.manual:
-                            self.finished_info.emit(True, "Bạn đang dùng bản fakeRemote mới nhất!")
+                            self.finished_info.emit(True, f"Bạn đang dùng bản fakeRemote mới nhất ({tag_name})!")
                         return
                 except Exception:
                     pass
@@ -1049,23 +1054,23 @@ class AutoUpdateWorker(QThread):
                     if remote_ts <= exe_mtime + 180:
                         try:
                             stamp_path.write_text(
-                                json.dumps({"updated_at": remote_updated, "size": remote_size}),
+                                json.dumps({"tag": tag_name, "updated_at": remote_updated, "size": remote_size}),
                                 encoding="utf-8",
                             )
                         except OSError:
                             pass
                         if self.manual:
-                            self.finished_info.emit(True, "Bạn đang dùng bản fakeRemote mới nhất!")
+                            self.finished_info.emit(True, f"Bạn đang dùng bản fakeRemote mới nhất ({tag_name})!")
                         return
                 except Exception:
                     pass
 
             if not frozen:
-                self.finished_info.emit(True, f"Có bản mới trên GitHub ({remote_updated[:19].replace('T', ' ')} UTC) — chế độ dev bỏ qua ghi đè.")
+                self.finished_info.emit(True, f"Bản Latest trên GitHub: {tag_name} ({remote_updated[:19].replace('T', ' ')} UTC) — chế độ dev bỏ qua ghi đè.")
                 return
 
             # 2. Download zip into temp staging folder
-            self.status_signal.emit("Có bản mới — đang tải cập nhật...")
+            self.status_signal.emit(f"Có bản mới {tag_name} — đang tải cập nhật...")
             upd_root = Path(tempfile.gettempdir()) / "fakeRemote_auto_update"
             try:
                 if upd_root.exists():
@@ -1110,7 +1115,7 @@ class AutoUpdateWorker(QThread):
 
             # Write update stamp into staged folder so the relaunched app knows it is up to date
             (stage_root / UPDATE_STAMP_FILE).write_text(
-                json.dumps({"updated_at": remote_updated, "size": remote_size}, indent=2),
+                json.dumps({"tag": tag_name, "updated_at": remote_updated, "size": remote_size}, indent=2),
                 encoding="utf-8",
             )
 
