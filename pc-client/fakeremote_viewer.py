@@ -2211,7 +2211,7 @@ class FakeRemoteViewer(QMainWindow):
         self.fake_info_lbl.setToolTip("Model iPhone & phiên bản iOS đang fake (FakeInfo)")
         mid_lay.addWidget(self.fake_info_lbl, 1)
 
-        st.addWidget(mid_st, 7)
+        st.addWidget(mid_st, 10)
 
         st_div = QFrame()
         st_div.setFrameShape(QFrame.VLine)
@@ -2219,14 +2219,14 @@ class FakeRemoteViewer(QMainWindow):
         st_div.setStyleSheet("background-color: #1e293b; border: none;")
         st.addWidget(st_div)
 
-        # Zone 3 (wide): Active RRS Name — readable 10-11.5px font, elided cleanly if ultra-long
+        # Zone 3 (7/24 = same width as FPS): Active RRS Name
         self.rrs_lbl = QLabel("—")
-        self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 11px; font-weight: 600;")
+        self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 10.5px; font-weight: 600;")
         self.rrs_lbl.setMinimumWidth(0)
         self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.rrs_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
         self.rrs_lbl.setToolTip("Tên RRS đang chạy trên iPhone")
-        st.addWidget(self.rrs_lbl, 10)
+        st.addWidget(self.rrs_lbl, 7)
 
         self.fake_badge = QPushButton("LOG: OFF")
         self.fake_badge.setFocusPolicy(Qt.NoFocus)
@@ -2403,16 +2403,9 @@ class FakeRemoteViewer(QMainWindow):
             self.fake_info_lbl.setStyleSheet(f"color: {self._fake_info_color}; font-size: {px}px; font-weight: 700;")
         if hasattr(self, "rrs_lbl"):
             raw = getattr(self, "_rrs_raw_text", self.rrs_lbl.text())
-            px = self._fit_font_px(self.rrs_lbl, raw, bold=False, min_px=10.5)
+            px = self._fit_font_px(self.rrs_lbl, raw, bold=False, min_px=8.0)
             self.rrs_lbl.setStyleSheet(f"color: {self._rrs_color}; font-size: {px}px; font-weight: 600;")
-            avail = self.rrs_lbl.width() - 2
-            if avail > 20 and raw:
-                f = QFont("Segoe UI")
-                f.setPixelSize(max(1, int(px + 0.5)))
-                f.setWeight(QFont.DemiBold)
-                self.rrs_lbl.setText(QFontMetricsF(f).elidedText(raw, Qt.ElideRight, avail))
-            else:
-                self.rrs_lbl.setText(raw)
+            self.rrs_lbl.setText(raw)
 
     def _update_responsive_status_font(self):
         if not hasattr(self, "st_widget"):
@@ -3243,17 +3236,10 @@ class FakeRemoteViewer(QMainWindow):
             return
         self._rrs_color = color
         self._rrs_raw_text = text
+        self.rrs_lbl.setText(text)
         self.rrs_lbl.setToolTip(tooltip)
-        px = self._fit_font_px(self.rrs_lbl, text, bold=False, min_px=10.5)
+        px = self._fit_font_px(self.rrs_lbl, text, bold=False, min_px=8.0)
         self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: {px}px; font-weight: 600;")
-        avail = self.rrs_lbl.width() - 2
-        if avail > 20 and text:
-            f = QFont("Segoe UI")
-            f.setPixelSize(max(1, int(px + 0.5)))
-            f.setWeight(QFont.DemiBold)
-            self.rrs_lbl.setText(QFontMetricsF(f).elidedText(text, Qt.ElideRight, avail))
-        else:
-            self.rrs_lbl.setText(text)
 
     def _apply_fake_info_label(self, text: str, color: str, tooltip: str):
         if not hasattr(self, "fake_info_lbl"):
