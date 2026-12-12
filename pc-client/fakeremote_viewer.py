@@ -2498,8 +2498,8 @@ class FakeRemoteViewer(QMainWindow):
         return False, msg
 
     def reload_connection(self, force_launch_app: bool = False):
-        """Cleanly reconnect; if disconnected (or right-clicked), wake fakeRemote app on iPhone over USB first."""
-        was_connected = self.viewport.is_connected()
+        """Cleanly reconnect; if disconnected or stalled at 0 FPS (or right-clicked), wake fakeRemote on iPhone first."""
+        was_connected = self.viewport.is_connected() and self.viewport.has_frame()
         dev = self._locked_device or self.current_device()
         udid = (dev.get("udid") or None) if (dev and dev.get("mode") == "usb") else None
 

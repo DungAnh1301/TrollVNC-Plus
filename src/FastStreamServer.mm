@@ -395,13 +395,36 @@ void tvFastStreamEncodePixelBuffer(CVPixelBufferRef pixelBuffer, int rotQ) {
                                                     &kCFTypeDictionaryKeyCallBacks,
                                                     &kCFTypeDictionaryValueCallBacks);
                 }
-                VTCompressionSessionEncodeFrame(gVTSession,
-                                                pixelBuffer,
-                                                pts,
-                                                kCMTimeInvalid,
-                                                frameProps,
-                                                (void *)(uintptr_t)(rotQ & 3),
-                                                NULL);
+                OSStatus encSt = VTCompressionSessionEncodeFrame(gVTSession,
+                                                                 pixelBuffer,
+                                                                 pts,
+                                                                 kCMTimeInvalid,
+                                                                 frameProps,
+                                                                 (void *)(uintptr_t)(rotQ & 3),
+                                                                 NULL);
+                if (encSt != noErr) {
+                    // iOS invalidates hardware VTCompressionSession after screen lock / respring (-12903).
+                    // Tear down, recreate immediately, and retry once with a fresh IDR keyframe.
+                    TVLog(@"FastStream: VTCompressionSessionEncodeFrame failed (%d) — recreating session", (int)encSt);
+                    destroyVTSession();
+                    if (ensureVTSession(w, h)) {
+                        gForceKeyframe.store(false, std::memory_order_relaxed);
+                        const void *k2[1] = {kVTEncodeFrameOptionKey_ForceKeyFrame};
+                        const void *v2[1] = {kCFBooleanTrue};
+                        CFDictionaryRef retryProps = CFDictionaryCreate(kCFAllocatorDefault, k2, v2, 1,
+                                                                        &kCFTypeDictionaryKeyCallBacks,
+                                                                        &kCFTypeDictionaryValueCallBacks);
+                        VTCompressionSessionEncodeFrame(gVTSession,
+                                                        pixelBuffer,
+                                                        CMTimeMake(1, 1000),
+                                                        kCMTimeInvalid,
+                                                        retryProps,
+                                                        (void *)(uintptr_t)(rotQ & 3),
+                                                        NULL);
+                        if (retryProps)
+                            CFRelease(retryProps);
+                    }
+                }
                 if (frameProps)
                     CFRelease(frameProps);
             }

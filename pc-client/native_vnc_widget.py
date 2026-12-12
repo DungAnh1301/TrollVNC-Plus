@@ -515,6 +515,10 @@ class NativeVNCViewport(QWidget):
         self._placeholder_text = "Đang kết nối fakeRemote...\n\nGõ full bàn phím & kéo thả Ảnh / Video thẳng vào đây!"
         self._has_frame = False
         self._paint_pending = False
+        self._h264_fallback_params: tuple[str, int, bool] | None = None
+        self._h264_watchdog = QTimer(self)
+        self._h264_watchdog.setSingleShot(True)
+        self._h264_watchdog.timeout.connect(self._on_h264_watchdog_timeout)
 
     def _on_vnc_frame(self):
         if not self._is_h264_active:
@@ -566,6 +570,8 @@ class NativeVNCViewport(QWidget):
     ):
         self._has_frame = False
         self._button_mask = 0
+        self._h264_watchdog.stop()
+        self._h264_fallback_params = (host, port, is_usb)
         self._placeholder_text = "Đang kết nối màn hình iPhone..."
         self.update()
         if use_h264 and self._h264_client is not None:
@@ -581,12 +587,30 @@ class NativeVNCViewport(QWidget):
                 usb_udid=usb_udid,
                 bitrate_kbps=bitrate_kbps,
             )
+            # If H.264 stream stalls with 0 frames for 2.5s (e.g. iOS VideoToolbox session invalidated),
+            # seamlessly fall back to classic VNC (5901) so the screen never hangs black.
+            self._h264_watchdog.start(2500)
         else:
             self._is_h264_active = False
             if self._h264_client is not None:
                 self._h264_client.stop()
             self._client = self._vnc_client
             self._vnc_client.start(host, port, is_usb=is_usb)
+
+    def _on_h264_watchdog_timeout(self):
+        if not self._is_h264_active or self._has_frame or not self._h264_fallback_params:
+            return
+        host, port, is_usb = self._h264_fallback_params
+        self._is_h264_active = False
+        if self._h264_client is not None:
+            self._h264_client.stop()
+        self._client = self._vnc_client
+        self._placeholder_text = "H.264 tạm treo — đang chuyển sang VNC..."
+        self.update()
+        self._vnc_client.start(host, port, is_usb=is_usb)
+
+    def has_frame(self) -> bool:
+        return self._has_frame
 
     def set_h264_bitrate(self, kbps: int):
         if self._h264_client is not None:
@@ -599,6 +623,8 @@ class NativeVNCViewport(QWidget):
         return self._client.consume_stats()
 
     def disconnect_vnc(self):
+        self._h264_watchdog.stop()
+        self._h264_fallback_params = None
         self._button_mask = 0
         self._vnc_client.stop()
         if self._h264_client is not None:
@@ -616,6 +642,8 @@ class NativeVNCViewport(QWidget):
         return self._client.snapshot_image()
 
     def _on_frame_ready(self):
+        if self._h264_watchdog.isActive():
+            self._h264_watchdog.stop()
         self._has_frame = True
         if not self._paint_pending:
             self._paint_pending = True
