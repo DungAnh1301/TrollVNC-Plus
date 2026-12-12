@@ -2129,7 +2129,7 @@ class FakeRemoteViewer(QMainWindow):
 
         # --- Single-Row 3-Zone Status Strip (22px): [7/24 Stats/Upload] | [10/24 = 5 VPN + 5 Fake Model·iOS] | [7/24 RRS] ---
         self.st_widget = QWidget()
-        self.st_widget.setFixedHeight(26)
+        self.st_widget.setFixedHeight(22)
         self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
         st = QHBoxLayout(self.st_widget)
         st.setContentsMargins(6, 2, 6, 2)
@@ -2185,7 +2185,7 @@ class FakeRemoteViewer(QMainWindow):
         self.vpn_btn = QPushButton("🛡️ —")
         self.vpn_btn.setFocusPolicy(Qt.NoFocus)
         self.vpn_btn.setCursor(Qt.PointingHandCursor)
-        self.vpn_btn.setFixedHeight(22)
+        self.vpn_btn.setFixedHeight(18)
         self.vpn_btn.setMinimumWidth(0)
         self.vpn_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.vpn_btn.setStyleSheet(
@@ -2417,8 +2417,8 @@ class FakeRemoteViewer(QMainWindow):
     def _update_responsive_status_font(self):
         if not hasattr(self, "st_widget"):
             return
-        # Allow each cell to auto-scale up to 15px (bounded cleanly by the 26px bar height and its own column width)
-        self._st_font_px = 15.0
+        # Keep exact 22px bar height; auto-scale each cell's font up to 12.5px to fill its own width cleanly
+        self._st_font_px = 12.5
         self._apply_all_status_fonts()
 
     def resizeEvent(self, event):
