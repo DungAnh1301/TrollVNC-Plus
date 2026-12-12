@@ -2152,7 +2152,8 @@ class FakeRemoteViewer(QMainWindow):
         self.fps_lbl = QLabel("— FPS")
         self.fps_lbl.setStyleSheet("color: #64748b; font-size: 10.5px; font-weight: 600;")
         self.fps_lbl.setMinimumWidth(0)
-        self.fps_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.fps_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.fps_lbl.setAlignment(Qt.AlignCenter)
         self.fps_lbl.setToolTip("Tốc độ khung hình, độ trễ & lưu lượng thực tế")
         left_lay.addWidget(self.fps_lbl, 1)
 
@@ -2206,8 +2207,8 @@ class FakeRemoteViewer(QMainWindow):
         self.fake_info_lbl = QLabel("—")
         self.fake_info_lbl.setStyleSheet("color: #64748b; font-size: 10.5px; font-weight: 700;")
         self.fake_info_lbl.setMinimumWidth(0)
-        self.fake_info_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.fake_info_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignCenter)
+        self.fake_info_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.fake_info_lbl.setAlignment(Qt.AlignCenter)
         self.fake_info_lbl.setToolTip("Model iPhone & phiên bản iOS đang fake (FakeInfo)")
         mid_lay.addWidget(self.fake_info_lbl, 1)
 
@@ -2223,8 +2224,8 @@ class FakeRemoteViewer(QMainWindow):
         self.rrs_lbl = QLabel("—")
         self.rrs_lbl.setStyleSheet("color: #64748b; font-size: 10.5px; font-weight: 600;")
         self.rrs_lbl.setMinimumWidth(0)
-        self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.rrs_lbl.setAlignment(Qt.AlignVCenter | Qt.AlignLeft)
+        self.rrs_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.rrs_lbl.setAlignment(Qt.AlignCenter)
         self.rrs_lbl.setToolTip("Tên RRS đang chạy trên iPhone")
         st.addWidget(self.rrs_lbl, 7)
 
@@ -2371,18 +2372,20 @@ class FakeRemoteViewer(QMainWindow):
                     QTimer.singleShot(0, self._remember_window_geometry)
         return super().nativeEvent(eventType, message)
 
-    def _fit_font_px(self, widget: QWidget, text: str, bold: bool = True, max_px: float | None = None, min_px: float = 8.5) -> float:
-        """Compute the largest font size (in px) so `text` fills `widget.width()` without clipping or wasted margin."""
-        cap = max_px if max_px is not None else self._st_font_px
-        avail = widget.width() - 2
-        if avail <= 12 or not text:
-            return min(cap, 12.0)
-        px = cap
+    def _fit_font_px(self, widget: QWidget, text: str, bold: bool = True, max_px: float | None = None, min_px: float = 6.5) -> float:
+        """Largest font size (px) whose rendered width AND height both fit cleanly inside `widget`."""
+        avail_w = widget.width() - 2
+        avail_h = (widget.height() if widget.height() > 6 else 18) - 1
+        cap = min(max_px if max_px is not None else float(avail_h), float(avail_h))
+        if avail_w <= 10 or not text:
+            return min(cap, 11.0)
+        px = round(cap * 2.0) / 2.0
         while px > min_px:
             f = QFont("Segoe UI")
             f.setPixelSize(max(1, int(px + 0.5)))
             f.setWeight(QFont.Bold if bold else QFont.DemiBold)
-            if QFontMetricsF(f).horizontalAdvance(text) * 1.02 + 1 <= avail:
+            fm = QFontMetricsF(f)
+            if fm.height() <= avail_h + 1 and (fm.horizontalAdvance(text) + 1) <= avail_w:
                 return px
             px = round(px - 0.5, 1)
         return min_px
@@ -2403,15 +2406,14 @@ class FakeRemoteViewer(QMainWindow):
             self.fake_info_lbl.setStyleSheet(f"color: {self._fake_info_color}; font-size: {px}px; font-weight: 700;")
         if hasattr(self, "rrs_lbl"):
             raw = getattr(self, "_rrs_raw_text", self.rrs_lbl.text())
-            px = self._fit_font_px(self.rrs_lbl, raw, bold=False, min_px=8.0)
+            px = self._fit_font_px(self.rrs_lbl, raw, bold=False, min_px=6.5)
             self.rrs_lbl.setStyleSheet(f"color: {self._rrs_color}; font-size: {px}px; font-weight: 600;")
             self.rrs_lbl.setText(raw)
 
     def _update_responsive_status_font(self):
         if not hasattr(self, "st_widget"):
             return
-        # Keep exact 22px bar height; auto-scale each cell's font up to 12.5px to fill its own width cleanly
-        self._st_font_px = 12.5
+        self._st_font_px = 18.0
         self._apply_all_status_fonts()
 
     def resizeEvent(self, event):
@@ -3238,7 +3240,7 @@ class FakeRemoteViewer(QMainWindow):
         self._rrs_raw_text = text
         self.rrs_lbl.setText(text)
         self.rrs_lbl.setToolTip(tooltip)
-        px = self._fit_font_px(self.rrs_lbl, text, bold=False, min_px=8.0)
+        px = self._fit_font_px(self.rrs_lbl, text, bold=False, min_px=6.5)
         self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: {px}px; font-weight: 600;")
 
     def _apply_fake_info_label(self, text: str, color: str, tooltip: str):
