@@ -1331,6 +1331,28 @@ class SetupDialog(QDialog):
         r_upd.addWidget(chk_upd_btn)
         cfg.addLayout(r_upd)
 
+        r_wheel = QHBoxLayout()
+        r_wheel.addWidget(QLabel("Độ nhạy cuộn chuột:"))
+        self.wheel_sens_combo = QComboBox()
+        for lbl, val in (
+            ("Rất nhẹ (50%)", 0.5),
+            ("Nhẹ (75%)", 0.75),
+            ("Vừa (100% — Mặc định)", 1.0),
+            ("Nhanh (140%)", 1.4),
+            ("Rất nhanh (180%)", 1.8),
+        ):
+            self.wheel_sens_combo.addItem(lbl, val)
+        ws_idx = self.wheel_sens_combo.findData(parent.wheel_sensitivity)
+        if ws_idx < 0:
+            ws_idx = 2
+        self.wheel_sens_combo.setCurrentIndex(ws_idx)
+        r_wheel.addWidget(self.wheel_sens_combo, 1)
+        cfg.addLayout(r_wheel)
+
+        self.direct_paste_chk = QCheckBox("Tắt hỏi Allow Paste khi Ctrl+V (gõ thẳng — chỉ bật cho máy bị hỏi Allow)")
+        self.direct_paste_chk.setChecked(parent.direct_type_paste)
+        cfg.addWidget(self.direct_paste_chk)
+
         save_btn = QPushButton("Lưu cài đặt")
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self._save_settings)
@@ -1415,6 +1437,9 @@ class SetupDialog(QDialog):
         self.viewer.upload_album = self.album_combo.currentText().strip()
         self.viewer.auto_convert_video = self.ffmpeg_chk.isChecked()
         self.viewer.auto_update = self.auto_update_chk.isChecked()
+        self.viewer.direct_type_paste = self.direct_paste_chk.isChecked()
+        self.viewer.wheel_sensitivity = float(self.wheel_sens_combo.currentData() or 1.0)
+        self.viewer.viewport.set_wheel_sensitivity(self.viewer.wheel_sensitivity)
         self.viewer.h264_bitrate_kbps = int(self.quality_combo.currentData() or 12000)
         self.viewer.viewport.set_h264_bitrate(self.viewer.h264_bitrate_kbps)
         self.viewer.max_fps = int(self.fps_combo.currentData() or 0)
@@ -1657,6 +1682,8 @@ class FakeRemoteViewer(QMainWindow):
         self.upload_album = "PC Transfers"
         self.auto_convert_video = find_ffmpeg() is not None
         self.auto_update = True
+        self.direct_type_paste = False
+        self.wheel_sensitivity = 1.0
         self._update_worker: AutoUpdateWorker | None = None
         self.capcut_auto_send = False
         self.capcut_watch_dir = _default_capcut_dir()
@@ -1801,6 +1828,8 @@ class FakeRemoteViewer(QMainWindow):
             self.upload_album = data.get("upload_album", self.upload_album)
             self.auto_convert_video = bool(data.get("auto_convert_video", self.auto_convert_video))
             self.auto_update = bool(data.get("auto_update", True))
+            self.direct_type_paste = bool(data.get("direct_type_paste", False))
+            self.wheel_sensitivity = float(data.get("wheel_sensitivity", 1.0))
             self.vnc_port = int(data.get("vnc_port", self.vnc_port))
             self.media_port = int(data.get("media_port", self.media_port))
             uq = int(data.get("usb_jpeg_quality", self.usb_jpeg_quality) or 7)
@@ -1845,6 +1874,8 @@ class FakeRemoteViewer(QMainWindow):
             "upload_album": self.upload_album,
             "auto_convert_video": self.auto_convert_video,
             "auto_update": self.auto_update,
+            "direct_type_paste": self.direct_type_paste,
+            "wheel_sensitivity": self.wheel_sensitivity,
             "vnc_port": self.vnc_port,
             "media_port": self.media_port,
             "usb_jpeg_quality": self.usb_jpeg_quality,
@@ -1925,6 +1956,14 @@ class FakeRemoteViewer(QMainWindow):
                 color: #f1f5f9;
                 font-family: "Segoe UI", sans-serif;
                 font-size: 12px;
+            }
+            QToolTip {
+                background-color: #1e293b;
+                color: #f8fafc;
+                border: 1px solid #38bdf8;
+                border-radius: 5px;
+                padding: 5px 8px;
+                font-size: 11px;
             }
             QComboBox, QLineEdit, QTextEdit, QTableWidget {
                 background-color: #111827;
@@ -2129,7 +2168,7 @@ class FakeRemoteViewer(QMainWindow):
 
         # --- Single-Row 3-Zone Status Strip (22px): [7/24 Stats/Upload] | [10/24 = 5 VPN + 5 Fake Model·iOS] | [7/24 RRS] ---
         self.st_widget = QWidget()
-        self.st_widget.setFixedHeight(22)
+        self.st_widget.setFixedHeight(28)
         self.st_widget.setStyleSheet("background-color: #0b0f19; border-bottom: 1px solid #1e293b;")
         st = QHBoxLayout(self.st_widget)
         st.setContentsMargins(6, 2, 6, 2)
@@ -2183,20 +2222,53 @@ class FakeRemoteViewer(QMainWindow):
         mid_lay.setContentsMargins(0, 0, 0, 0)
         mid_lay.setSpacing(4)
 
-        self.vpn_btn = QPushButton("🛡️ —")
+        self.vpn_btn = QPushButton("")
         self.vpn_btn.setFocusPolicy(Qt.NoFocus)
         self.vpn_btn.setCursor(Qt.PointingHandCursor)
-        self.vpn_btn.setFixedHeight(18)
+        self.vpn_btn.setFixedHeight(26)
         self.vpn_btn.setMinimumWidth(0)
         self.vpn_btn.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.vpn_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #64748b; border: none; "
-            "padding: 0px 2px; font-size: 10.5px; font-weight: 700; text-align: center; }"
-            "QPushButton:hover { color: #e2e8f0; }"
+            "QPushButton { background: transparent; border: none; padding: 0px; }"
+            "QPushButton:hover { background-color: rgba(148, 163, 184, 0.10); border-radius: 3px; }"
         )
-        self.vpn_btn.setToolTip("Vị trí VPN trên iPhone — Bấm để Check IP lại ngay")
+        self.vpn_btn.setToolTip("Vị trí VPN & IP trên iPhone — Bấm để Check IP lại ngay")
         self.vpn_btn.clicked.connect(lambda: self._poll_active_rrs(force_vpn=True))
-        mid_lay.addWidget(self.vpn_btn, 1)
+
+        vpn_inner = QHBoxLayout(self.vpn_btn)
+        vpn_inner.setContentsMargins(0, 0, 1, 0)
+        vpn_inner.setSpacing(1)
+
+        self.vpn_icon_lbl = QLabel("🛡️")
+        self.vpn_icon_lbl.setFixedWidth(13)
+        self.vpn_icon_lbl.setAlignment(Qt.AlignCenter)
+        self.vpn_icon_lbl.setStyleSheet("color: #64748b; font-size: 12px; background: transparent;")
+        self.vpn_icon_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        vpn_inner.addWidget(self.vpn_icon_lbl)
+
+        vpn_text_col = QVBoxLayout()
+        vpn_text_col.setContentsMargins(0, 0, 0, 0)
+        vpn_text_col.setSpacing(0)
+
+        self.vpn_loc_lbl = QLabel("—")
+        self.vpn_loc_lbl.setMinimumWidth(0)
+        self.vpn_loc_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.vpn_loc_lbl.setAlignment(Qt.AlignCenter)
+        self.vpn_loc_lbl.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 700; background: transparent;")
+        self.vpn_loc_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        vpn_text_col.addWidget(self.vpn_loc_lbl, 1)
+
+        self.vpn_ip_lbl = QLabel("")
+        self.vpn_ip_lbl.setMinimumWidth(0)
+        self.vpn_ip_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.vpn_ip_lbl.setAlignment(Qt.AlignCenter)
+        self.vpn_ip_lbl.setStyleSheet("color: #f8fafc; font-size: 9.5px; font-weight: 700; background: transparent;")
+        self.vpn_ip_lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.vpn_ip_lbl.hide()
+        vpn_text_col.addWidget(self.vpn_ip_lbl, 1)
+
+        vpn_inner.addLayout(vpn_text_col, 1)
+        mid_lay.addWidget(self.vpn_btn, 6)
 
         mid_div = QFrame()
         mid_div.setFrameShape(QFrame.VLine)
@@ -2210,7 +2282,7 @@ class FakeRemoteViewer(QMainWindow):
         self.fake_info_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.fake_info_lbl.setAlignment(Qt.AlignCenter)
         self.fake_info_lbl.setToolTip("Model iPhone & phiên bản iOS đang fake (FakeInfo)")
-        mid_lay.addWidget(self.fake_info_lbl, 1)
+        mid_lay.addWidget(self.fake_info_lbl, 4)
 
         st.addWidget(mid_st, 10)
 
@@ -2249,6 +2321,7 @@ class FakeRemoteViewer(QMainWindow):
         self.viewport = NativeVNCViewport(
             self,
             paste_media_handler=self._try_paste_clipboard_media,
+            direct_type_paste_handler=self._try_direct_type_paste,
             pre_paste_text_handler=self._sync_pc_clipboard_before_paste,
             interact_sync_handler=self._sync_pc_clipboard_on_interact,
         )
@@ -2256,6 +2329,7 @@ class FakeRemoteViewer(QMainWindow):
         self.viewport.connected_signal.connect(self._on_vnc_connected)
         self.viewport.disconnected_signal.connect(self._on_vnc_disconnected)
         self.viewport.files_dropped.connect(self.start_upload)
+        self.viewport.set_wheel_sensitivity(self.wheel_sensitivity)
         root.addWidget(self.viewport, 1)
 
         # Full-desktop QR / Image Snip Overlay
@@ -2394,13 +2468,22 @@ class FakeRemoteViewer(QMainWindow):
         if hasattr(self, "fps_lbl"):
             px = self._fit_font_px(self.fps_lbl, self.fps_lbl.text(), bold=True)
             self.fps_lbl.setStyleSheet(f"color: {self._fps_color}; font-size: {px}px; font-weight: 700;")
-        if hasattr(self, "vpn_btn"):
-            px = self._fit_font_px(self.vpn_btn, self.vpn_btn.text(), bold=True)
-            self.vpn_btn.setStyleSheet(
-                f"QPushButton {{ background: transparent; color: {self._vpn_color}; border: none; "
-                f"padding: 0px 1px; font-size: {px}px; font-weight: 700; text-align: center; }}"
-                f"QPushButton:hover {{ color: #e2e8f0; }}"
+        if hasattr(self, "vpn_loc_lbl"):
+            loc_txt = self.vpn_loc_lbl.text()
+            ip_txt = self.vpn_ip_lbl.text() if hasattr(self, "vpn_ip_lbl") else ""
+            has_ip = bool(ip_txt) and self.vpn_ip_lbl.isVisible()
+            loc_px = self._fit_font_px(
+                self.vpn_loc_lbl, loc_txt, bold=True, max_px=(10.5 if has_ip else 13.0), min_px=6.0
             )
+            self.vpn_loc_lbl.setStyleSheet(
+                f"color: {self._vpn_color}; font-size: {loc_px}px; font-weight: 700; background: transparent;"
+            )
+            if has_ip:
+                ip_col = "#f8fafc" if self._vpn_color == "#38bdf8" else "#fde68a"
+                ip_px = self._fit_font_px(self.vpn_ip_lbl, ip_txt, bold=True, max_px=10.5, min_px=6.5)
+                self.vpn_ip_lbl.setStyleSheet(
+                    f"color: {ip_col}; font-size: {ip_px}px; font-weight: 700; background: transparent;"
+                )
         if hasattr(self, "fake_info_lbl"):
             px = self._fit_font_px(self.fake_info_lbl, self.fake_info_lbl.text(), bold=True)
             self.fake_info_lbl.setStyleSheet(f"color: {self._fake_info_color}; font-size: {px}px; font-weight: 700;")
@@ -2694,6 +2777,23 @@ class FakeRemoteViewer(QMainWindow):
         paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
         if paths:
             self.start_upload(paths)
+
+    def _try_direct_type_paste(self) -> bool:
+        """Type single-line printable ASCII directly over HID on Ctrl+V when enabled in Settings."""
+        if not self.direct_type_paste or self._closing:
+            return False
+        text = self._read_pc_clipboard_text()
+        if not text:
+            return False
+        clean = text.rstrip("\r\n")
+        if not clean or len(clean) > 400 or "\n" in clean or "\r" in clean:
+            return False
+        if not all(0x20 <= ord(ch) <= 0x7E for ch in clean):
+            return False
+        # Skip direct HID typing if text contains US/UK layout-ambiguous symbols (# @ " ~ \ |) so paste stays 100% exact
+        if any(ch in '#@"~\\|' for ch in clean):
+            return False
+        return self.viewport.type_ascii_text(clean)
 
     def _try_paste_clipboard_media(self) -> bool:
         """If Windows clipboard holds a screenshot/image or copied files, upload them straight to iPhone."""
@@ -3215,23 +3315,29 @@ class FakeRemoteViewer(QMainWindow):
             return
         if not visible or not text:
             self._vpn_color = "#64748b"
-            self.vpn_btn.setText("🛡️ —")
+            self.vpn_icon_lbl.setText("🛡️")
+            self.vpn_loc_lbl.setText("—")
+            self.vpn_ip_lbl.setText("")
+            self.vpn_ip_lbl.hide()
             self.vpn_btn.setToolTip(tooltip or "Cập nhật fakeRemote v2.0.4 trên iPhone để hiện vị trí VPN")
-            self.vpn_btn.setStyleSheet(
-                f"QPushButton {{ background: transparent; color: #64748b; border: none; "
-                f"padding: 0px 2px; font-size: {self._st_font_px}px; font-weight: 700; text-align: center; }}"
-                f"QPushButton:hover {{ color: #e2e8f0; }}"
-            )
+            self._apply_all_status_fonts()
             return
+        parts = text.split("|", 2)
+        if len(parts) == 3:
+            icon_txt, loc_txt, ip_txt = parts[0], parts[1], parts[2]
+        else:
+            icon_txt, loc_txt, ip_txt = "🛡️", text.replace("🛡️", "").strip(), ""
         self._vpn_color = color
-        self.vpn_btn.setText(text)
+        self.vpn_icon_lbl.setText(icon_txt or "🛡️")
+        self.vpn_loc_lbl.setText(loc_txt or "—")
+        if ip_txt:
+            self.vpn_ip_lbl.setText(ip_txt)
+            self.vpn_ip_lbl.show()
+        else:
+            self.vpn_ip_lbl.setText("")
+            self.vpn_ip_lbl.hide()
         self.vpn_btn.setToolTip(tooltip)
-        px = self._fit_font_px(self.vpn_btn, text, bold=True)
-        self.vpn_btn.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: {color}; border: none; "
-            f"padding: 0px 1px; font-size: {px}px; font-weight: 700; text-align: center; }}"
-            f"QPushButton:hover {{ color: #e2e8f0; }}"
-        )
+        self._apply_all_status_fonts()
 
     def _apply_rrs_label(self, text: str, color: str, tooltip: str):
         if not hasattr(self, "rrs_lbl"):
@@ -3260,7 +3366,7 @@ class FakeRemoteViewer(QMainWindow):
             return
         url = f"http://{host}:{port}/api/rrs" + ("?refresh_vpn=1" if force_vpn else "")
         if force_vpn:
-            self._apply_vpn_badge("🛡️ ...", "#94a3b8", "Đang kiểm tra lại IP/VPN trên iPhone...", True)
+            self._apply_vpn_badge("🛡️|...|Checking...", "#94a3b8", "Đang kiểm tra lại IP/VPN trên iPhone...", True)
         self._rrs_poll_busy = True
 
         def _worker():
@@ -3314,7 +3420,7 @@ class FakeRemoteViewer(QMainWindow):
                         city_code = self._short_city_code(city, region)
                         if vpn_on:
                             loc_short = f"{cc}-{city_code}" if (cc and city_code and city_code != cc) else (cc or "VPN")
-                            v_txt = f"🛡️ {loc_short}"
+                            v_txt = f"🛡️|{loc_short}|{pub_ip}"
                             v_col = "#38bdf8"
                             v_tip = (
                                 f"VPN: ĐANG BẬT\n"
@@ -3325,7 +3431,8 @@ class FakeRemoteViewer(QMainWindow):
                             )
                         else:
                             loc_short = f"{cc}-{city_code}" if (cc and city_code and city_code != cc) else (cc or "")
-                            v_txt = f"⚠️ NoVPN" + (f" ({cc})" if cc else "")
+                            nv_loc = "NoVPN" + (f" ({cc})" if cc else "")
+                            v_txt = f"⚠️|{nv_loc}|{pub_ip}"
                             v_col = "#f59e0b"
                             v_tip = (
                                 f"VPN: ĐANG TẮT (chú ý bật VPN trước khi vào TikTok!)\n"

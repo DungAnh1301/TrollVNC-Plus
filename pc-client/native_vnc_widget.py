@@ -50,6 +50,9 @@ for _i in range(1, 13):
     QT_KEY_TO_KEYSYM[getattr(Qt, f"Key_F{_i}")] = 0xFFBD + _i
 
 
+_SHIFTED_ASCII = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()_+{}|:"<>?~')
+
+
 def qt_event_to_keysym(event) -> int | None:
     key = event.key()
     if key in QT_KEY_TO_KEYSYM:
@@ -479,13 +482,25 @@ class NativeVNCViewport(QWidget):
         self,
         parent: QWidget | None = None,
         paste_media_handler=None,
+        direct_type_paste_handler=None,
         pre_paste_text_handler=None,
         interact_sync_handler=None,
     ):
         super().__init__(parent)
         self._paste_media_handler = paste_media_handler
+        self._direct_type_paste_handler = direct_type_paste_handler
         self._pre_paste_text_handler = pre_paste_text_handler
         self._interact_sync_handler = interact_sync_handler
+        self._swallow_v_release = False
+        self._is_direct_typing = False
+        self._typing_lock = threading.Lock()
+        self._wheel_accum = 0
+        self._wheel_anchor = (0, 0)
+        self._wheel_swiping = False
+        self._wheel_sensitivity = 1.0
+        self._wheel_timer = QTimer(self)
+        self._wheel_timer.setSingleShot(True)
+        self._wheel_timer.timeout.connect(self._flush_wheel_scroll)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
@@ -627,6 +642,12 @@ class NativeVNCViewport(QWidget):
     def set_max_fps(self, max_fps: int):
         self._client.set_max_fps(max_fps)
 
+    def set_wheel_sensitivity(self, sensitivity: float):
+        try:
+            self._wheel_sensitivity = max(0.3, min(2.5, float(sensitivity)))
+        except (TypeError, ValueError):
+            self._wheel_sensitivity = 1.0
+
     def consume_stats(self) -> tuple[int, int, float]:
         return self._client.consume_stats()
 
@@ -738,18 +759,122 @@ class NativeVNCViewport(QWidget):
 
     def wheelEvent(self, event):
         dy = event.angleDelta().y()
-        if dy == 0:
+        if dy == 0 or not self._client.connected:
             return
-        bit = 8 if dy > 0 else 16
-        x, y = self._widget_to_fb(event.position().toPoint())
-        self._client.send_pointer(self._button_mask | bit, x, y)
-        self._client.send_pointer(self._button_mask, x, y)
+        self._wheel_accum += dy
+        self._wheel_anchor = self._widget_to_fb(event.position().toPoint())
+        if not self._wheel_timer.isActive():
+            self._wheel_timer.start(35)
         event.accept()
 
+    def _flush_wheel_scroll(self):
+        accum = self._wheel_accum
+        self._wheel_accum = 0
+        if accum == 0 or not self._client.connected or self._button_mask != 0 or self._wheel_swiping:
+            return
+        fb_w, fb_h = self._client.fb_size
+        if fb_w <= 0 or fb_h <= 0:
+            return
+
+        # Standard Windows PC scroll: wheel down (accum < 0) -> finger swipes UP to reveal lower content / next TikTok
+        notches = max(1.0, abs(accum) / 120.0)
+        direction = -1 if accum < 0 else 1  # -1 = swipe up (scroll down), +1 = swipe down (scroll up)
+        sens = self._wheel_sensitivity
+        dist_ratio = min(0.56, (0.13 + (notches - 1.0) * 0.06) * sens)
+        dist_px = max(36.0, fb_h * dist_ratio)
+
+        # Keep swipe strictly inside safe interior (14%..86% Y) so top/bottom cursor positions never clip or trigger Control Center/Home
+        ax, ay = self._wheel_anchor
+        x = max(int(fb_w * 0.08), min(int(fb_w * 0.92), ax))
+        min_y = int(fb_h * 0.14)
+        max_y = int(fb_h * 0.86)
+        if direction < 0:
+            # Swiping UP: ensure enough room above start_y
+            start_y = max(min(ay, max_y), int(min_y + dist_px))
+            start_y = min(start_y, max_y)
+            end_y = max(min_y, int(start_y - dist_px))
+        else:
+            # Swiping DOWN: ensure enough room below start_y
+            start_y = min(max(ay, min_y), int(max_y - dist_px))
+            start_y = max(start_y, min_y)
+            end_y = min(max_y, int(start_y + dist_px))
+
+        if abs(end_y - start_y) < 20:
+            return
+
+        client = self._client
+        steps = 8 if notches <= 1.5 else 10
+        step_sleep = 0.008  # ~64-80ms smooth inertial flick
+
+        def _swipe_worker():
+            self._wheel_swiping = True
+            try:
+                client.send_pointer(1, x, start_y)
+                time.sleep(0.006)
+                for i in range(1, steps + 1):
+                    t = i / steps
+                    # Smooth ease-out curve for natural iOS UIScrollView momentum
+                    eased = 1.0 - (1.0 - t) * (1.0 - t)
+                    cy = int(round(start_y + (end_y - start_y) * eased))
+                    client.send_pointer(1, x, cy)
+                    time.sleep(step_sleep)
+                client.send_pointer(0, x, end_y)
+            finally:
+                self._wheel_swiping = False
+
+        threading.Thread(target=_swipe_worker, daemon=True).start()
+
+    def type_ascii_text(self, text: str) -> bool:
+        """Stream printable ASCII directly via HID keystrokes (bypasses iOS UIPasteboard 'Allow Paste' dialog)."""
+        if not text or not self._client.connected:
+            return False
+        client = self._client
+
+        def _worker():
+            with self._typing_lock:
+                self._is_direct_typing = True
+                try:
+                    # Unconditionally release iOS Command/Shift/Alt modifiers first so keys aren't interpreted as shortcuts
+                    for mod_ks in (0xFFE3, 0xFFE4, 0xFFE1, 0xFFE2, 0xFFE9, 0xFFEA):
+                        client.send_key(mod_ks, False)
+                    time.sleep(0.012)
+                    shift_down = False
+                    try:
+                        for ch in text:
+                            need_shift = ch in _SHIFTED_ASCII
+                            if need_shift != shift_down:
+                                client.send_key(0xFFE1, need_shift)
+                                shift_down = need_shift
+                                time.sleep(0.002)
+                            ks = ord(ch)
+                            client.send_key(ks, True)
+                            time.sleep(0.0025)
+                            client.send_key(ks, False)
+                            time.sleep(0.0025)
+                    finally:
+                        if shift_down:
+                            client.send_key(0xFFE1, False)
+                finally:
+                    self._is_direct_typing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return True
+
     def keyPressEvent(self, event):
+        if self._is_direct_typing:
+            event.accept()
+            return
         has_ctrl = bool(event.modifiers() & Qt.ControlModifier)
         if has_ctrl and event.key() == Qt.Key_V:
+            if event.isAutoRepeat():
+                event.accept()
+                return
             if self._paste_media_handler and self._paste_media_handler():
+                self._swallow_v_release = True
+                event.accept()
+                return
+            if self._direct_type_paste_handler and self._direct_type_paste_handler():
+                self._swallow_v_release = True
                 event.accept()
                 return
             if self._pre_paste_text_handler:
@@ -766,6 +891,14 @@ class NativeVNCViewport(QWidget):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_V and self._swallow_v_release:
+            if not event.isAutoRepeat():
+                self._swallow_v_release = False
+            event.accept()
+            return
+        if self._is_direct_typing and event.key() in (Qt.Key_Control, Qt.Key_Shift):
+            event.accept()
+            return
         ks = qt_event_to_keysym(event)
         if ks is not None:
             self._client.send_key(ks, False)
