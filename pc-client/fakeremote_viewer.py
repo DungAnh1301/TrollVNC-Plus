@@ -2887,11 +2887,17 @@ class FakeRemoteViewer(QMainWindow):
         dst_dir = str(Path(sys.executable).resolve().parent)
         self.add_log("[Update] Đã tải xong bản mới — đang tự khởi động lại để cập nhật...")
         self._closing = True
-        self._remember_window_geometry()
-        self._unregister_global_hotkeys()
-        self._capcut_watcher.stop()
-        self.viewport.disconnect_vnc()
-        self._clear_usb_forwarders()
+        for _cleanup in (
+            self._remember_window_geometry,
+            self._unregister_global_hotkeys,
+            self._capcut_watcher.stop_listening,
+            self.viewport.disconnect_vnc,
+            self._clear_usb_forwarders,
+        ):
+            try:
+                _cleanup()
+            except Exception:
+                pass
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             subprocess.Popen(
