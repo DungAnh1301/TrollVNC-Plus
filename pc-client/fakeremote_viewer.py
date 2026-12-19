@@ -2276,13 +2276,32 @@ class FakeRemoteViewer(QMainWindow):
         mid_div.setStyleSheet("background-color: #1e293b; border: none;")
         mid_lay.addWidget(mid_div)
 
-        self.fake_info_lbl = QLabel("—")
-        self.fake_info_lbl.setStyleSheet("color: #64748b; font-size: 10.5px; font-weight: 700;")
-        self.fake_info_lbl.setMinimumWidth(0)
-        self.fake_info_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.fake_info_lbl.setAlignment(Qt.AlignCenter)
-        self.fake_info_lbl.setToolTip("Model iPhone & phiên bản iOS đang fake (FakeInfo)")
-        mid_lay.addWidget(self.fake_info_lbl, 4)
+        self.fake_info_box = QWidget()
+        self.fake_info_box.setFixedHeight(26)
+        self.fake_info_box.setMinimumWidth(0)
+        self.fake_info_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.fake_info_box.setStyleSheet("background: transparent; border: none;")
+        self.fake_info_box.setToolTip("Model iPhone & phiên bản iOS đang fake (FakeInfo)")
+        fi_col = QVBoxLayout(self.fake_info_box)
+        fi_col.setContentsMargins(0, 0, 0, 0)
+        fi_col.setSpacing(0)
+
+        self.fake_model_lbl = QLabel("—")
+        self.fake_model_lbl.setMinimumWidth(0)
+        self.fake_model_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.fake_model_lbl.setAlignment(Qt.AlignCenter)
+        self.fake_model_lbl.setStyleSheet("color: #64748b; font-size: 10px; font-weight: 700; background: transparent;")
+        fi_col.addWidget(self.fake_model_lbl, 1)
+
+        self.fake_ios_lbl = QLabel("")
+        self.fake_ios_lbl.setMinimumWidth(0)
+        self.fake_ios_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.fake_ios_lbl.setAlignment(Qt.AlignCenter)
+        self.fake_ios_lbl.setStyleSheet("color: #f8fafc; font-size: 9.5px; font-weight: 700; background: transparent;")
+        self.fake_ios_lbl.hide()
+        fi_col.addWidget(self.fake_ios_lbl, 1)
+
+        mid_lay.addWidget(self.fake_info_box, 4)
 
         st.addWidget(mid_st, 10)
 
@@ -2484,9 +2503,21 @@ class FakeRemoteViewer(QMainWindow):
                 self.vpn_ip_lbl.setStyleSheet(
                     f"color: {ip_col}; font-size: {ip_px}px; font-weight: 700; background: transparent;"
                 )
-        if hasattr(self, "fake_info_lbl"):
-            px = self._fit_font_px(self.fake_info_lbl, self.fake_info_lbl.text(), bold=True)
-            self.fake_info_lbl.setStyleSheet(f"color: {self._fake_info_color}; font-size: {px}px; font-weight: 700;")
+        if hasattr(self, "fake_model_lbl"):
+            m_txt = self.fake_model_lbl.text()
+            ios_txt = self.fake_ios_lbl.text() if hasattr(self, "fake_ios_lbl") else ""
+            has_ios = bool(ios_txt) and self.fake_ios_lbl.isVisible()
+            m_px = self._fit_font_px(
+                self.fake_model_lbl, m_txt, bold=True, max_px=(10.5 if has_ios else 13.0), min_px=6.0
+            )
+            self.fake_model_lbl.setStyleSheet(
+                f"color: {self._fake_info_color}; font-size: {m_px}px; font-weight: 700; background: transparent;"
+            )
+            if has_ios:
+                ios_px = self._fit_font_px(self.fake_ios_lbl, ios_txt, bold=True, max_px=10.5, min_px=6.5)
+                self.fake_ios_lbl.setStyleSheet(
+                    f"color: #f8fafc; font-size: {ios_px}px; font-weight: 700; background: transparent;"
+                )
         if hasattr(self, "rrs_lbl"):
             raw = getattr(self, "_rrs_raw_text", self.rrs_lbl.text())
             px = self._fit_font_px(self.rrs_lbl, raw, bold=False, min_px=6.5)
@@ -3356,13 +3387,23 @@ class FakeRemoteViewer(QMainWindow):
         self.rrs_lbl.setStyleSheet(f"color: {color}; font-size: {px}px; font-weight: 600;")
 
     def _apply_fake_info_label(self, text: str, color: str, tooltip: str):
-        if not hasattr(self, "fake_info_lbl"):
+        if not hasattr(self, "fake_model_lbl"):
             return
         self._fake_info_color = color
-        self.fake_info_lbl.setText(text)
-        self.fake_info_lbl.setToolTip(tooltip)
-        px = self._fit_font_px(self.fake_info_lbl, text, bold=True)
-        self.fake_info_lbl.setStyleSheet(f"color: {color}; font-size: {px}px; font-weight: 700;")
+        if "|" in text:
+            m_txt, ios_txt = text.split("|", 1)
+            m_txt, ios_txt = m_txt.strip(), ios_txt.strip()
+        else:
+            m_txt, ios_txt = text.strip(), ""
+        self.fake_model_lbl.setText(m_txt or "—")
+        if ios_txt:
+            self.fake_ios_lbl.setText(ios_txt)
+            self.fake_ios_lbl.show()
+        else:
+            self.fake_ios_lbl.setText("")
+            self.fake_ios_lbl.hide()
+        self.fake_info_box.setToolTip(tooltip)
+        self._apply_all_status_fonts()
 
     def _poll_active_rrs(self, force_vpn: bool = False):
         if self._closing or self._rrs_poll_busy:
@@ -3403,9 +3444,11 @@ class FakeRemoteViewer(QMainWindow):
                             m_disp = m_disp[7:].strip()
                         m_disp = m_disp.replace("Pro Max", "PM").replace("Pro", "P")
                         if m_disp and fake_ver:
-                            fi_txt = f"{m_disp}·{fake_ver}"
+                            fi_txt = f"{m_disp}|iOS {fake_ver}"
+                        elif fake_ver:
+                            fi_txt = f"iOS {fake_ver}"
                         else:
-                            fi_txt = m_disp or fake_ver
+                            fi_txt = m_disp
                         fi_tip = (
                             f"Thông số máy đang Fake (FakeInfo):\n"
                             f"Model: {fake_sale or '—'} ({fake_model or '—'})\n"
