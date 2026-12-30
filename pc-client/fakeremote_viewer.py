@@ -14,11 +14,19 @@ import threading
 import ctypes.wintypes as wt
 import subprocess
 import urllib.parse
+import platform
 from datetime import datetime, timezone
 from pathlib import Path
 
+from diagnostic_log import (
+    DIAGNOSTIC_BUILD, diag, diag_exception, device_tag, export_diagnostics, get_log_dir,
+    init_diagnostics, new_session_id, shutdown_diagnostics, flush_diagnostics,
+)
+
+DIAGNOSTICS_ACTIVE = bool(init_diagnostics())
+
 import requests
-from PySide6.QtCore import Qt, QEvent, QTimer, QPoint, QRect, QSize, Signal, QThread
+from PySide6.QtCore import Qt, QEvent, QTimer, QPoint, QRect, QSize, Signal, QThread, QUrl, qInstallMessageHandler
 from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
@@ -33,6 +41,7 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QGuiApplication,
     QKeySequence,
+    QDesktopServices,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -73,6 +82,56 @@ from trollvnc_plus import (
     format_bytes,
 )
 from native_vnc_widget import NativeVNCViewport
+
+WINDOWS_VERSION = "2.0.7"
+DIAGNOSTIC_REVISION = "vpn-usb-reconnect-2"
+
+
+def _diagnostic_http_call(call, method: str, url: str, **kwargs):
+    if not DIAGNOSTICS_ACTIVE:
+        return call(url, **kwargs)
+    request_id = new_session_id("http")
+    fields = dict(request_id=request_id, method=method.upper(), timeout=kwargs.get("timeout"),
+                  stream=bool(kwargs.get("stream")))
+    try:
+        endpoint = urllib.parse.urlsplit(url)
+        fields.update(host=endpoint.hostname, path=endpoint.path)
+        fields["port"] = endpoint.port
+    except Exception as exc:
+        fields["endpoint_metadata_error"] = type(exc).__name__
+    started = time.monotonic()
+    diag("http.begin", **fields)
+    try:
+        response = call(url, **kwargs)
+    except Exception as exc:
+        diag_exception("http.failed", exc, elapsed_ms=round((time.monotonic() - started) * 1000, 1), **fields)
+        raise
+    diag("http.response", level="WARNING" if response.status_code >= 400 else "INFO",
+         status=response.status_code, elapsed_ms=round((time.monotonic() - started) * 1000, 1), **fields)
+    return response
+
+
+def _diagnostic_get(url: str, **kwargs):
+    return _diagnostic_http_call(requests.get, "GET", url, **kwargs)
+
+
+class _DiagnosticHTTPSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        parent_request = super().request
+        return _diagnostic_http_call(
+            lambda endpoint, **options: parent_request(method, endpoint, **options),
+            method, url, **kwargs,
+        )
+
+
+def _diagnostic_device(dev):
+    if not isinstance(dev, dict):
+        return None
+    return {
+        "mode": dev.get("mode"), "device_id": dev.get("device_id"),
+        "device_tag": device_tag(dev.get("udid") or dev.get("key")),
+        "ip": dev.get("ip"), "vnc": dev.get("vnc"), "media": dev.get("media"),
+    }
 
 user32 = ctypes.windll.user32
 user32.WindowFromPoint.argtypes = [wt.POINT]
@@ -1009,7 +1068,7 @@ class AutoUpdateWorker(QThread):
         stamp_path = app_dir / UPDATE_STAMP_FILE
 
         try:
-            r = requests.get(
+            r = _diagnostic_get(
                 UPDATE_RELEASE_API,
                 headers={"User-Agent": "fakeRemote-Updater", "Accept": "application/vnd.github+json"},
                 timeout=6,
@@ -1089,7 +1148,7 @@ class AutoUpdateWorker(QThread):
 
             zip_file = upd_root / "update.zip"
             got = 0
-            with requests.get(dl_url, stream=True, timeout=(10, 180), headers={"User-Agent": "fakeRemote-Updater"}) as dr:
+            with _diagnostic_get(dl_url, stream=True, timeout=(10, 180), headers={"User-Agent": "fakeRemote-Updater"}) as dr:
                 dr.raise_for_status()
                 total = int(dr.headers.get("Content-Length") or remote_size or 0)
                 with open(zip_file, "wb") as f:
@@ -1158,6 +1217,7 @@ class AutoUpdateWorker(QThread):
             self.progress_signal.emit(100)
             self.ready_to_apply.emit(str(bat_path), str(stage_root))
         except Exception as e:
+            diag_exception("updater.failed", e, manual=self.manual)
             if self.manual:
                 self.finished_info.emit(False, f"Lỗi kiểm tra cập nhật: {e}")
 
@@ -1168,7 +1228,7 @@ class SetupDialog(QDialog):
     def __init__(self, parent: "FakeRemoteViewer"):
         super().__init__(parent)
         self.viewer = parent
-        self.setWindowTitle("Cài đặt fakeRemote & Trình duyệt iPhone")
+        self.setWindowTitle(f"Cài đặt fakeRemote v{WINDOWS_VERSION} & Trình duyệt iPhone")
         self.resize(560, 640)
         self.setStyleSheet(parent.styleSheet())
 
@@ -1365,6 +1425,35 @@ class SetupDialog(QDialog):
         cfg.addWidget(self.log_view, 1)
         tabs.addTab(cfg_tab, "Cài đặt & Nhật ký")
 
+        if DIAGNOSTICS_ACTIVE:
+            diagnostics_tab = QWidget()
+            diagnostics_layout = QVBoxLayout(diagnostics_tab)
+            diagnostics_help = QLabel(
+                "Log chi tiết đang được ghi tự động.\n"
+                "Khi đổi VPN hoặc bị đứng, bấm nút đánh dấu tương ứng.\n"
+                "Sau đó kết nối lại như bình thường và xuất ZIP để gửi chẩn đoán."
+            )
+            diagnostics_help.setWordWrap(True)
+            diagnostics_layout.addWidget(diagnostics_help)
+            mark_vpn_btn = QPushButton("Đánh dấu: vừa đổi VPN")
+            mark_vpn_btn.clicked.connect(lambda: parent.mark_diagnostic("vpn_switch"))
+            diagnostics_layout.addWidget(mark_vpn_btn)
+            mark_stall_btn = QPushButton("Đánh dấu: mất kết nối / đứng hình")
+            mark_stall_btn.clicked.connect(lambda: parent.mark_diagnostic("connection_stalled"))
+            diagnostics_layout.addWidget(mark_stall_btn)
+            export_log_btn = QPushButton("Xuất log chẩn đoán (.zip)")
+            export_log_btn.clicked.connect(parent.export_diagnostic_logs)
+            diagnostics_layout.addWidget(export_log_btn)
+            open_log_btn = QPushButton("Mở thư mục log")
+            open_log_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(get_log_dir())))
+            diagnostics_layout.addWidget(open_log_btn)
+            log_path_label = QLabel(get_log_dir())
+            log_path_label.setWordWrap(True)
+            log_path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            diagnostics_layout.addWidget(log_path_label)
+            diagnostics_layout.addStretch()
+            tabs.addTab(diagnostics_tab, "Chẩn đoán kết nối")
+
         p_tab = QWidget()
         pl = QVBoxLayout(p_tab)
         pb = QHBoxLayout()
@@ -1406,8 +1495,15 @@ class SetupDialog(QDialog):
         tabs.addTab(f_tab, "Tệp trên iPhone")
 
         root.addWidget(tabs)
-        self._load_photos()
-        self._load_files()
+
+        def load_browser_tab(index):
+            if tabs.widget(index) is p_tab:
+                self._load_photos()
+            elif tabs.widget(index) is f_tab:
+                self._load_files()
+
+        # Keep diagnostics/export available immediately when the phone API is down.
+        tabs.currentChanged.connect(load_browser_tab)
 
     def _scan_capcut_dir(self):
         detected, label = _detect_capcut_export_dir()
@@ -1463,7 +1559,7 @@ class SetupDialog(QDialog):
 
     def _load_photos(self):
         try:
-            r = requests.get(f"{self.viewer.media_base_url()}/api/photos?limit=50", timeout=5)
+            r = _diagnostic_get(f"{self.viewer.media_base_url()}/api/photos?limit=50", timeout=5)
             items = r.json().get("photos", [])
             self.photos_tbl.setRowCount(len(items))
             for row, it in enumerate(items):
@@ -1472,19 +1568,19 @@ class SetupDialog(QDialog):
                 self.photos_tbl.setItem(row, 0, cell)
                 self.photos_tbl.setItem(row, 1, QTableWidgetItem(it.get("type", "")))
                 self.photos_tbl.setItem(row, 2, QTableWidgetItem(f"{it.get('width', 0)}x{it.get('height', 0)}"))
-        except Exception:
-            pass
+        except Exception as exc:
+            diag_exception("browser.photos_failed", exc)
 
     def _load_files(self):
         try:
-            r = requests.get(f"{self.viewer.media_base_url()}/api/files", timeout=5)
+            r = _diagnostic_get(f"{self.viewer.media_base_url()}/api/files", timeout=5)
             items = r.json().get("files", [])
             self.files_tbl.setRowCount(len(items))
             for row, it in enumerate(items):
                 self.files_tbl.setItem(row, 0, QTableWidgetItem(it.get("name", "")))
                 self.files_tbl.setItem(row, 1, QTableWidgetItem(format_bytes(int(it.get("size", 0)))))
-        except Exception:
-            pass
+        except Exception as exc:
+            diag_exception("browser.files_failed", exc)
 
     def _download_photo(self):
         row = self.photos_tbl.currentRow()
@@ -1655,7 +1751,7 @@ class FakeRemoteViewer(QMainWindow):
 
     ios_clip_received = Signal(str)
     capcut_fs_changed = Signal()
-    reconnect_ready = Signal(dict)
+    reconnect_checked = Signal(str, str, dict)
     rrs_updated = Signal(str, str, str)
     vpn_updated = Signal(str, str, str, bool)
     fake_info_updated = Signal(str, str, str)
@@ -1665,6 +1761,12 @@ class FakeRemoteViewer(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("fakeRemote")
+        self._diagnostic_session = new_session_id("viewer")
+        self._diagnostic_attempt = None
+        self._diagnostic_last_tick = time.monotonic()
+        self._diagnostic_vpn_state = None
+        self._diagnostic_rrs_state = None
+        diag("viewer.created", viewer=self._diagnostic_session, diagnostic_build=DIAGNOSTIC_BUILD)
         ico_path = (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "fakeremote.ico")
         if not ico_path.is_file():
             ico_path = Path(__file__).resolve().parent / "fakeremote.ico"
@@ -1711,7 +1813,7 @@ class FakeRemoteViewer(QMainWindow):
         self._clip_inflight_text = ""
         self._clip_inflight_done = threading.Event()
         self._clip_inflight_done.set()
-        self._clip_session = requests.Session()
+        self._clip_session = _DiagnosticHTTPSession()
         self._last_pc_clip_ts = 0.0
         self._last_win_clip_seq = int(user32.GetClipboardSequenceNumber() or 0)
         self._last_seen_rrs_key = ""
@@ -1727,7 +1829,8 @@ class FakeRemoteViewer(QMainWindow):
         self._capcut_watcher = CapCutFolderWatcher()
         self._conn_mode = "usb"  # "usb" or "wifi" — strictly locked, never auto-switches
         self._locked_device: dict | None = None
-        self._reconnect_busy = False
+        self._reconnect_probe_id: str | None = None
+        self._usb_missing_count = 0
         self._force_reconnect_on_scan = False
         self._closing = False
         self._saved_vp_h = 0
@@ -1747,6 +1850,9 @@ class FakeRemoteViewer(QMainWindow):
             except Exception:
                 pass
         self._load_config()
+        diag("viewer.settings", viewer=self._diagnostic_session, mode=self._conn_mode,
+             vnc_port=self.vnc_port, media_port=self.media_port, bitrate_kbps=self.h264_bitrate_kbps,
+             max_fps=self.max_fps, capcut_auto_send=self.capcut_auto_send, auto_update=self.auto_update)
         self._apply_style()
         self._build_ui()
 
@@ -1770,7 +1876,7 @@ class FakeRemoteViewer(QMainWindow):
 
         # 2-way PC <-> iPhone UTF-8 clipboard sync (Win32 sequence watcher + delivery confirmation + pre-paste sync)
         self.ios_clip_received.connect(self._apply_ios_clipboard_to_pc)
-        self.reconnect_ready.connect(self._on_reconnect_ready)
+        self.reconnect_checked.connect(self._on_reconnect_checked)
         QApplication.clipboard().dataChanged.connect(self._on_pc_clipboard_changed)
         self._win_clip_timer = QTimer(self)
         self._win_clip_timer.timeout.connect(self._check_win32_clipboard_seq)
@@ -1799,6 +1905,11 @@ class FakeRemoteViewer(QMainWindow):
         self._fps_timer.timeout.connect(self._update_fps_badge)
         self._fps_timer.start(1000)
 
+        self._diagnostic_timer = QTimer(self)
+        self._diagnostic_timer.timeout.connect(self._diagnostic_tick)
+        if DIAGNOSTICS_ACTIVE:
+            self._diagnostic_timer.start(5000)
+
         # Event-driven CapCut watcher (0% CPU when idle; 1s timer runs ONLY while a video is actively rendering)
         self.capcut_fs_changed.connect(self._on_capcut_fs_changed)
         self._capcut_timer = QTimer(self)
@@ -1817,6 +1928,76 @@ class FakeRemoteViewer(QMainWindow):
         QTimer.singleShot(4000, lambda: self.start_auto_update(manual=False) if self.auto_update else None)
 
         self.scan_devices()
+
+    def _diagnostic_state(self):
+        return {
+            "viewer": self._diagnostic_session,
+            "attempt": self._diagnostic_attempt,
+            "mode": self._conn_mode,
+            "device": _diagnostic_device(self.current_device()),
+            "locked_device": _diagnostic_device(self._locked_device),
+            "active_usb_device_id": self.active_usb_device_id,
+            "forwarders": {kind: {"local_port": fw.local_port, "device_id": fw.device_id}
+                           for kind, fw in list(self.usb_forwarders.items())},
+            "reconnect_busy": self._reconnect_probe_id is not None,
+            "usb_missing_count": self._usb_missing_count,
+            "force_reconnect_on_scan": self._force_reconnect_on_scan,
+            "scan_running": bool(self.scan_worker and self.scan_worker.isRunning()),
+            "transfer_running": bool(self.worker and self.worker.isRunning()),
+            "upload_queue_batches": len(self._upload_queue),
+            "temporary_files": len(self._temp_paste_files),
+            "clipboard_poll_busy": self._clip_poll_busy,
+            "clipboard_push_inflight": self._clip_push_inflight,
+            "rrs_poll_busy": self._rrs_poll_busy,
+            "visible": self.isVisible(), "minimized": self.isMinimized(),
+            "closing": self._closing,
+            "viewport": self.viewport.diagnostic_snapshot(),
+        }
+
+    def _record_diagnostic(self, event: str, **fields):
+        if not DIAGNOSTICS_ACTIVE:
+            return
+        try:
+            state = self._diagnostic_state()
+            state.update(fields)
+            diag(event, **state)
+        except Exception as exc:
+            diag_exception("viewer.event_snapshot_failed", exc, original_event=event)
+
+    def _diagnostic_tick(self):
+        try:
+            now = time.monotonic()
+            gap_ms = round((now - self._diagnostic_last_tick) * 1000, 1)
+            self._diagnostic_last_tick = now
+            diag("viewer.snapshot", ui_tick_gap_ms=gap_ms, **self._diagnostic_state())
+            if gap_ms > 8000:
+                diag("viewer.ui_timer_delayed", level="WARNING", gap_ms=gap_ms,
+                     viewer=self._diagnostic_session)
+        except Exception as exc:
+            diag_exception("viewer.snapshot_failed", exc)
+
+    def mark_diagnostic(self, reason: str):
+        try:
+            diag("user.marker", reason=reason, **self._diagnostic_state())
+            self.add_log("[Chẩn đoán] Đã đánh dấu đổi VPN" if reason == "vpn_switch"
+                         else "[Chẩn đoán] Đã đánh dấu mất kết nối / đứng hình")
+        except Exception as exc:
+            diag_exception("user.marker_failed", exc, reason=reason)
+
+    def export_diagnostic_logs(self):
+        suggested = str(Path.home() / f"fakeRemote-diagnostics-{datetime.now():%Y%m%d-%H%M%S}.zip")
+        destination, _ = QFileDialog.getSaveFileName(self, "Xuất log chẩn đoán", suggested, "ZIP (*.zip)")
+        if not destination:
+            return
+        if not destination.lower().endswith(".zip"):
+            destination += ".zip"
+        try:
+            diag("user.export_requested", **self._diagnostic_state())
+            exported = export_diagnostics(destination)
+            QMessageBox.information(self, "Log chẩn đoán", f"Đã lưu log:\n{exported}")
+        except Exception as exc:
+            diag_exception("user.export_failed", exc)
+            QMessageBox.warning(self, "Log chẩn đoán", "Không xuất được log. Hãy thử vị trí lưu khác.")
 
     def _load_config(self):
         cfg_file = _config_path()
@@ -2618,6 +2799,8 @@ class FakeRemoteViewer(QMainWindow):
         """Zero-delay fast-path before Ctrl+V: skip HTTP if already synced; only push when text genuinely changed."""
         if self._closing:
             return
+        diag("clipboard.pre_paste_sync", viewer=self._diagnostic_session,
+             push_inflight=self._clip_push_inflight)
         seq = int(user32.GetClipboardSequenceNumber() or 0)
         with self._clip_lock:
             if seq and seq == self._last_win_clip_seq and self._last_pushed_clip and self._clip_push_inflight == 0:
@@ -2702,10 +2885,10 @@ class FakeRemoteViewer(QMainWindow):
                     self._clip_push_inflight = max(0, self._clip_push_inflight - 1)
                 done_ev.set()
 
-        threading.Thread(target=_send, daemon=True).start()
+        threading.Thread(target=_send, name="fakeRemote-clipboard-push", daemon=True).start()
 
     def _poll_ios_clipboard(self):
-        if self._clip_poll_busy or self._reconnect_busy or self._closing:
+        if self._clip_poll_busy or self._closing:
             return
         if not self.isVisible() or self.isMinimized():
             return
@@ -2725,7 +2908,7 @@ class FakeRemoteViewer(QMainWindow):
 
         def _fetch():
             try:
-                r = requests.get(url, timeout=1.5)
+                r = _diagnostic_get(url, timeout=1.5)
                 if r.status_code == 200:
                     data = r.json()
                     if data.get("ok"):
@@ -2749,12 +2932,12 @@ class FakeRemoteViewer(QMainWindow):
                                 emit_text = ios_text
                         if emit_text:
                             self.ios_clip_received.emit(emit_text)
-            except Exception:
-                pass
+            except Exception as exc:
+                diag_exception("clipboard.poll_failed", exc, generation=poll_gen)
             finally:
                 self._clip_poll_busy = False
 
-        threading.Thread(target=_fetch, daemon=True).start()
+        threading.Thread(target=_fetch, name="fakeRemote-clipboard-pull", daemon=True).start()
 
     def _apply_ios_clipboard_to_pc(self, text: str):
         self._suppress_pc_clip_event = True
@@ -2886,6 +3069,9 @@ class FakeRemoteViewer(QMainWindow):
             self._status_reset_timer.start(ms)
 
     def start_auto_update(self, manual: bool = False):
+        if DIAGNOSTIC_BUILD and not manual:
+            diag("updater.skipped", reason="keep_diagnostic_build")
+            return
         if self._closing:
             return
         if self._update_worker and self._update_worker.isRunning():
@@ -2965,6 +3151,8 @@ class FakeRemoteViewer(QMainWindow):
             self._schedule_status_reset(12000)
 
     def _clear_usb_forwarders(self):
+        diag("viewer.usb_forwarders_clear", viewer=self._diagnostic_session,
+             active_device_id=self.active_usb_device_id, kinds=list(self.usb_forwarders))
         for fw in self.usb_forwarders.values():
             fw.close()
         self.usb_forwarders.clear()
@@ -2974,6 +3162,8 @@ class FakeRemoteViewer(QMainWindow):
         if self.active_usb_device_id == device_id and "vnc" in self.usb_forwarders and "media" in self.usb_forwarders:
             return
         self._clear_usb_forwarders()
+        diag("viewer.usb_forwarders_create", viewer=self._diagnostic_session, device_id=device_id,
+             device_tag=device_tag(udid), vnc_port=self.vnc_port, media_port=self.media_port)
         self.usb_forwarders["vnc"] = USBPortForwarder(device_id, self.vnc_port, rfb_fix_ctrl=False, udid=udid)
         self.usb_forwarders["media"] = USBPortForwarder(device_id, self.media_port, udid=udid)
         self.active_usb_device_id = device_id
@@ -3002,6 +3192,7 @@ class FakeRemoteViewer(QMainWindow):
 
     def _on_mode_changed(self, _idx: int):
         new_mode = self.mode_combo.currentData()
+        self._record_diagnostic("user.mode_selected", selected_mode=new_mode)
         if new_mode == self._conn_mode:
             return
         self._conn_mode = new_mode
@@ -3054,6 +3245,8 @@ class FakeRemoteViewer(QMainWindow):
 
     def reload_connection(self, force_launch_app: bool = False):
         """Cleanly reconnect; if disconnected or stalled at 0 FPS (or right-clicked), wake fakeRemote on iPhone first."""
+        self._record_diagnostic("user.reload_connection", force_launch_app=force_launch_app)
+        self._reconnect_probe_id = None
         was_connected = self.viewport.is_connected() and self.viewport.has_frame()
         dev = self._locked_device or self.current_device()
         udid = (dev.get("udid") or None) if (dev and dev.get("mode") == "usb") else None
@@ -3068,7 +3261,8 @@ class FakeRemoteViewer(QMainWindow):
                     need_wake = True
                 else:
                     _ps.close()
-            except Exception:
+            except Exception as exc:
+                diag_exception("reconnect.wake_probe_failed", exc)
                 need_wake = True
 
         self.viewport.disconnect_vnc()
@@ -3090,7 +3284,9 @@ class FakeRemoteViewer(QMainWindow):
                 self.status_lbl.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 600;")
 
                 def _wake_bg():
+                    diag("reconnect.wake_begin", device_tag=device_tag(udid))
                     ok, _info = self._launch_fakeremote_app_usb(udid)
+                    diag("reconnect.wake_result", ok=ok, device_tag=device_tag(udid))
                     if ok:
                         time.sleep(1.8)
                     self.wake_scan_ready.emit()
@@ -3102,7 +3298,11 @@ class FakeRemoteViewer(QMainWindow):
 
     def scan_devices(self):
         if self.scan_worker and self.scan_worker.isRunning():
+            self._record_diagnostic("scan.skipped", reason="already_running")
             return
+        self._reconnect_probe_id = None
+        self._usb_missing_count = 0
+        self._record_diagnostic("scan.requested")
         self.scan_btn.setEnabled(False)
         mode_lbl = "USB" if self._conn_mode == "usb" else "Wi-Fi"
         self.status_lbl.setText(f"Đang quét {mode_lbl}...")
@@ -3111,6 +3311,7 @@ class FakeRemoteViewer(QMainWindow):
         self.scan_worker.start()
 
     def _on_scan_done(self, devices: list):
+        self._record_diagnostic("scan.result", found=[_diagnostic_device(d) for d in devices])
         self.scan_btn.setEnabled(True)
         force_reconn = self._force_reconnect_on_scan
         self._force_reconnect_on_scan = False
@@ -3132,11 +3333,14 @@ class FakeRemoteViewer(QMainWindow):
         if prev_key:
             if matched_idx >= 0:
                 self.dev_combo.setCurrentIndex(matched_idx)
+                changed_id = devices[matched_idx].get("device_id") != self._locked_device.get("device_id")
                 self._locked_device = devices[matched_idx]
-                if force_reconn or not self.viewport.is_connected():
+                if force_reconn or changed_id or not self.viewport.is_connected():
                     self._connect_selected_device()
             else:
-                self.status_lbl.setText(f"Đang chờ đúng máy cũ kết nối lại ({prev_key})...")
+                # QComboBox selects the first row when populated, even if it is a different phone.
+                self.dev_combo.setCurrentIndex(-1)
+                self.status_lbl.setText("Đang chờ iPhone đã chọn kết nối lại...")
                 self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
             return
 
@@ -3150,6 +3354,7 @@ class FakeRemoteViewer(QMainWindow):
         self._connect_selected_device()
 
     def _on_device_chosen(self, _idx: int):
+        self._record_diagnostic("user.device_selected", selected_index=_idx)
         dev = self.current_device()
         if dev:
             self._locked_device = dev
@@ -3158,70 +3363,120 @@ class FakeRemoteViewer(QMainWindow):
             self._connect_selected_device()
 
     def _check_auto_reconnect(self):
-        """If the locked device dropped or its USB device_id changed, probe ONLY that exact device and reconnect."""
-        if self._closing or not self._locked_device or self._reconnect_busy or self._force_reconnect_on_scan:
+        """Check the selected phone off the UI thread, including while video still looks connected."""
+        if self._closing or not self._locked_device or self._reconnect_probe_id or self._force_reconnect_on_scan:
+            diag("reconnect.skipped", reason="closing_no_target_busy_or_scanning")
             return
         if self.scan_worker and self.scan_worker.isRunning():
+            diag("reconnect.skipped", reason="scan_worker_running")
             return
         locked = dict(self._locked_device)
         if locked.get("mode") != self._conn_mode:
+            diag("reconnect.skipped", reason="mode_mismatch")
+            return
+        connected = self.viewport.is_connected() and self.current_device() is not None
+        if connected and locked["mode"] != "usb":
+            diag("reconnect.skipped", reason="wifi_connected")
             return
 
-        id_changed = False
-        if locked["mode"] == "usb":
-            target_udid = locked.get("udid")
-            for u in usbmux_list_usb_devices():
-                if u.get("udid") == target_udid:
-                    if u.get("device_id") != locked.get("device_id"):
-                        id_changed = True
-                    break
-
-        if self.viewport.is_connected() and not id_changed:
-            return
-
-        self._reconnect_busy = True
-        self.status_lbl.setText(f"Mất kết nối ({locked.get('label', '')[:28]}) — đang tự nối lại...")
-        self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+        probe_id = new_session_id("reconnect")
+        self._reconnect_probe_id = probe_id
+        vnc_port, media_port = self.vnc_port, self.media_port
+        diag("reconnect.probe_begin", probe_id=probe_id, connected=connected, mode=locked["mode"],
+             device_id=locked.get("device_id"), device_tag=device_tag(locked.get("udid")))
 
         def _probe():
+            outcome = "unavailable"
             try:
                 if locked["mode"] == "usb":
-                    target_udid = locked.get("udid")
-                    for u in usbmux_list_usb_devices():
-                        if u.get("udid") == target_udid:
-                            s = usbmux_connect_device(u["device_id"], self.vnc_port, timeout=1.2)
-                            s.close()
-                            updated = dict(locked)
-                            updated["device_id"] = u["device_id"]
-                            self.reconnect_ready.emit(updated)
-                            return
-                else:
-                    ip = locked.get("ip")
-                    if ip:
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s.settimeout(1.0)
-                        try:
-                            if s.connect_ex((ip, self.vnc_port)) == 0:
-                                self.reconnect_ready.emit(locked)
-                        finally:
-                            s.close()
-            except Exception:
-                pass
+                    udid = locked.get("udid")
+                    match = next((u for u in usbmux_list_usb_devices() if udid and u.get("udid") == udid), None)
+                    if not match or match.get("device_id") is None:
+                        outcome = "missing"
+                        return
+                    if connected and match["device_id"] == locked.get("device_id"):
+                        outcome = "unchanged"
+                        return
+                    locked["device_id"] = match["device_id"]
+                    # A modern phone may already serve H.264 via /api/ping before VNC is available.
+                    port = vnc_port
+                    try:
+                        sock = usbmux_connect_device(locked["device_id"], port, timeout=1.2)
+                    except OSError:
+                        if not locked.get("media"):
+                            raise
+                        port = media_port
+                        sock = usbmux_connect_device(locked["device_id"], port, timeout=1.2)
+                    sock.close()
+                    diag("reconnect.probe_ready", probe_id=probe_id, device_id=locked["device_id"],
+                         device_tag=device_tag(udid), port=port, mode="usb")
+                    outcome = "ready"
+                elif locked.get("ip"):
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                        sock.settimeout(1.0)
+                        result = sock.connect_ex((locked["ip"], vnc_port))
+                        diag("reconnect.tcp_probe_result", probe_id=probe_id, result=result, port=vnc_port)
+                        if result == 0:
+                            outcome = "ready"
+            except Exception as exc:
+                diag_exception("reconnect.probe_failed", exc, probe_id=probe_id)
             finally:
-                self._reconnect_busy = False
+                diag("reconnect.probe_end", probe_id=probe_id, outcome=outcome)
+                if not self._closing:
+                    self.reconnect_checked.emit(probe_id, outcome, locked)
 
-        threading.Thread(target=_probe, daemon=True).start()
+        threading.Thread(target=_probe, name="fakeRemote-reconnect", daemon=True).start()
 
-    def _on_reconnect_ready(self, dev: dict):
-        if self._closing or not self._locked_device or self._locked_device.get("key") != dev.get("key"):
+    def _on_reconnect_checked(self, probe_id: str, outcome: str, dev: dict):
+        # Manual selection, refresh or a newer connection invalidates any queued result.
+        if self._reconnect_probe_id != probe_id:
+            diag("reconnect.result_ignored", probe_id=probe_id, reason="superseded")
             return
+        self._reconnect_probe_id = None
+        if (self._closing or not self._locked_device or self._force_reconnect_on_scan
+                or dev.get("mode") != self._conn_mode or self._locked_device.get("key") != dev.get("key")):
+            self._record_diagnostic("reconnect.result_ignored", candidate=_diagnostic_device(dev))
+            return
+        if outcome == "missing":
+            self._usb_missing_count += 1
+            diag("reconnect.target_not_found", probe_id=probe_id, consecutive=self._usb_missing_count,
+                 device_tag=device_tag(dev.get("udid")))
+            # Do not tear down a healthy session for a single transient empty ListDevices response.
+            if self._usb_missing_count == 2:
+                self._record_diagnostic("reconnect.usb_lost", probe_id=probe_id)
+                self.dev_combo.setCurrentIndex(-1)
+                self.viewport.disconnect_vnc()
+                self._clear_usb_forwarders()
+                self._on_vnc_disconnected("usb_target_missing")
+                self.status_lbl.setText("Đang chờ iPhone qua USB...")
+                self.status_lbl.setToolTip("Chưa thấy iPhone đã chọn qua USB. Sẽ tự kết nối khi máy trở lại.")
+            return
+
+        self._usb_missing_count = 0
+        if outcome == "unchanged":
+            diag("reconnect.skipped", reason="viewport_reports_connected_same_usb_id", probe_id=probe_id)
+            return
+        if outcome != "ready":
+            self.status_lbl.setText("Đang chờ fakeRemote trên iPhone...")
+            self.status_lbl.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+            return
+        if (self.viewport.is_connected() and self.current_device() is not None
+                and self._locked_device.get("device_id") == dev.get("device_id")):
+            diag("reconnect.result_ignored", probe_id=probe_id, reason="already_connected")
+            return
+        self._record_diagnostic("reconnect.applying", probe_id=probe_id, candidate=_diagnostic_device(dev))
         self._locked_device = dev
         for i in range(self.dev_combo.count()):
             item_dev = self.dev_combo.itemData(i)
             if isinstance(item_dev, dict) and item_dev.get("key") == dev.get("key"):
                 self.dev_combo.setItemData(i, dev)
-                self.dev_combo.setCurrentIndex(i)
                 break
+        else:
+            # An empty scan cleared the dropdown, but the lock still identifies the phone.
+            i = self.dev_combo.count()
+            self.dev_combo.addItem(dev["label"], dev)
+            diag("reconnect.selection_restored", probe_id=probe_id, device_id=dev.get("device_id"))
+        self.dev_combo.setCurrentIndex(i)
         self.viewport.disconnect_vnc()
         self._clear_usb_forwarders()
         self._connect_selected_device()
@@ -3241,6 +3496,7 @@ class FakeRemoteViewer(QMainWindow):
                     self._snap_window_to_aspect(target_h)
 
     def _on_vnc_connected(self, w: int, h: int):
+        self._record_diagnostic("viewer.connected_callback", width=w, height=h)
         if w > 0 and h > 0:
             self._on_vnc_fb_resized(w, h)
         dev = self.current_device()
@@ -3311,6 +3567,7 @@ class FakeRemoteViewer(QMainWindow):
         )
 
     def _on_vnc_disconnected(self, _reason: str):
+        self._record_diagnostic("viewer.disconnected_callback", reason=_reason)
         if self._closing:
             return
         if hasattr(self, "fps_lbl"):
@@ -3418,13 +3675,26 @@ class FakeRemoteViewer(QMainWindow):
 
         def _worker():
             try:
-                r = requests.get(url, timeout=1.5)
+                r = _diagnostic_get(url, timeout=1.5)
                 if r.status_code == 200:
                     data = r.json()
+                    vpn_state = (data.get("vpnOn"), device_tag(data.get("vpnIfIp")),
+                                 device_tag(data.get("vpnIp")), data.get("vpnCountryCode"))
+                    if vpn_state != self._diagnostic_vpn_state:
+                        diag("vpn.status_changed", viewer=self._diagnostic_session,
+                             attempt=self._diagnostic_attempt, vpn_on=vpn_state[0],
+                             interface_ip_tag=vpn_state[1], public_ip_tag=vpn_state[2],
+                             country_code=vpn_state[3], forced_refresh=force_vpn)
+                        self._diagnostic_vpn_state = vpn_state
                     rrs_name = str(data.get("rrsName") or "").strip()
                     rrs_id = str(data.get("rrsId") or "").strip()
                     disp = str(data.get("display") or "").strip()
                     rrs_key = f"{rrs_id}|{disp}"
+                    rrs_state = device_tag(rrs_key)
+                    if rrs_state != self._diagnostic_rrs_state:
+                        diag("rrs.status_changed", viewer=self._diagnostic_session, rrs_tag=rrs_state,
+                             has_rrs=bool(rrs_id or disp))
+                        self._diagnostic_rrs_state = rrs_state
                     if rrs_key != self._last_seen_rrs_key:
                         self._last_seen_rrs_key = rrs_key
                         with self._clip_lock:
@@ -3499,28 +3769,33 @@ class FakeRemoteViewer(QMainWindow):
                     )
                     self.fake_info_updated.emit("—", "#64748b", "Cần cập nhật fakeRemote trên iPhone")
                     self.vpn_updated.emit("", "#64748b", "", False)
-            except Exception:
-                pass
+            except Exception as exc:
+                diag_exception("rrs.poll_failed", exc, viewer=self._diagnostic_session, force_vpn=force_vpn)
             finally:
                 self._rrs_poll_busy = False
                 if force_vpn:
                     self.vpn_recheck_ready.emit()
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_worker, name="fakeRemote-rrs-poll", daemon=True).start()
 
     def _connect_selected_device(self):
+        self._reconnect_probe_id = None
+        self._usb_missing_count = 0
+        self._diagnostic_attempt = new_session_id("connect")
+        self._record_diagnostic("connection.begin")
         dev = self.current_device()
         host, vnc_p, is_usb = self.resolve_endpoint("vnc")
         if not host or not dev:
+            self._record_diagnostic("connection.aborted", reason="no_endpoint_or_device")
             return
         media_url = f"{self.media_base_url()}/api/albums"
 
         def _fetch_albums():
             try:
-                r = requests.get(media_url, timeout=2)
+                r = _diagnostic_get(media_url, timeout=2)
                 self.cached_albums = r.json().get("albums", [])
-            except Exception:
-                pass
+            except Exception as exc:
+                diag_exception("connection.albums_failed", exc)
 
         threading.Thread(target=_fetch_albums, daemon=True).start()
 
@@ -3535,16 +3810,24 @@ class FakeRemoteViewer(QMainWindow):
         input_port = 5911
         stream_port = 5912
         try:
-            pr = requests.get(f"{self.media_base_url()}/api/ping", timeout=0.6)
+            pr = _diagnostic_get(f"{self.media_base_url()}/api/ping", timeout=0.6)
             if pr.status_code == 200:
                 pdata = pr.json()
+                diag("connection.server_capabilities", attempt=self._diagnostic_attempt,
+                     h264=pdata.get("h264") if isinstance(pdata, dict) else None,
+                     input_port=pdata.get("inputPort") if isinstance(pdata, dict) else None,
+                     stream_port=pdata.get("streamPort") if isinstance(pdata, dict) else None,
+                     version=pdata.get("version") if isinstance(pdata, dict) else None)
                 if isinstance(pdata, dict) and pdata.get("h264") is True:
                     use_h264 = True
                     input_port = int(pdata.get("inputPort") or 5911)
                     stream_port = int(pdata.get("streamPort") or 5912)
-        except Exception:
-            pass
+        except Exception as exc:
+            diag_exception("connection.capability_probe_failed", exc, attempt=self._diagnostic_attempt)
 
+        self._record_diagnostic("connection.transport_selected", use_h264=use_h264,
+                                input_port=input_port, stream_port=stream_port, vnc_port=vnc_p,
+                                bitrate_kbps=self.h264_bitrate_kbps)
         self.viewport.connect_to(
             host,
             vnc_p,
@@ -3624,6 +3907,9 @@ class FakeRemoteViewer(QMainWindow):
             self._capcut_timer.stop()
             return
         rendering, ready = self._capcut_watcher.poll()
+        if rendering or ready:
+            diag("capcut.files_observed", rendering_count=len(rendering), ready_count=len(ready),
+                 pending=self._capcut_watcher.has_pending())
         for p in rendering:
             name = Path(p).name
             self.add_log(f"[CapCut] Đang xuất {name}... chờ đóng gói xong để bắn sang iPhone")
@@ -3676,7 +3962,10 @@ class FakeRemoteViewer(QMainWindow):
 
     def start_upload(self, paths: list[str], delete_after: bool = False, source_tag: str = ""):
         valid = [p for p in paths if os.path.isfile(p)]
+        diag("upload.requested", source=source_tag, requested_count=len(paths), valid_count=len(valid),
+             delete_after=delete_after, queued_batches=len(self._upload_queue))
         if not valid:
+            diag("upload.skipped_missing_files", level="WARNING", requested_count=len(paths), source=source_tag)
             return
         if self.worker and self.worker.isRunning():
             self._upload_queue.append((valid, delete_after, source_tag))
@@ -3720,6 +4009,12 @@ class FakeRemoteViewer(QMainWindow):
                 self.fps_lbl.show()
 
     def _on_upload_done(self, ok: int, fail: int):
+        pending_temp_files = sum(p in self._temp_paste_files
+                                 for paths, _, _ in self._upload_queue for p in paths)
+        diag("upload.batch_completed_ui", ok=ok, fail=fail, queued_batches=len(self._upload_queue),
+             temporary_files=len(self._temp_paste_files), queued_temporary_files=pending_temp_files)
+        if pending_temp_files:
+            diag("upload.queued_temporary_cleanup_risk", level="WARNING", count=pending_temp_files)
         self._set_progress_visible(False)
         for tp_file in list(self._temp_paste_files):
             try:
@@ -3827,6 +4122,8 @@ class FakeRemoteViewer(QMainWindow):
             self._register_global_hotkeys()
 
     def closeEvent(self, event):
+        self._record_diagnostic("viewer.close_requested")
+        self._diagnostic_timer.stop()
         self._unregister_global_hotkeys()
         self._remember_window_geometry()
         self._closing = True
@@ -3856,10 +4153,45 @@ class FakeRemoteViewer(QMainWindow):
 
 
 def main():
+    diag("app.start", windows_version=WINDOWS_VERSION, python=sys.version.split()[0], platform=platform.platform(),
+         frozen=bool(getattr(sys, "frozen", False)), diagnostic_build=DIAGNOSTIC_BUILD,
+         diagnostic_revision=DIAGNOSTIC_REVISION,
+         requests_version=requests.__version__)
+    previous_qt_handler = None
+
+    def qt_message_handler(message_type, context, message):
+        diag("qt.message", level="ERROR" if int(message_type) in (2, 3) else "WARNING",
+             message_type=str(message_type), message=message,
+             source=Path(context.file).name if context.file else None, line=context.line)
+        if int(message_type) == 3:
+            flush_diagnostics()
+        if previous_qt_handler is not None:
+            previous_qt_handler(message_type, context, message)
+
+    if DIAGNOSTICS_ACTIVE:
+        previous_qt_handler = qInstallMessageHandler(qt_message_handler)
     app = QApplication(sys.argv)
-    win = FakeRemoteViewer()
-    win.show()
-    sys.exit(app.exec())
+    app.setApplicationVersion(WINDOWS_VERSION)
+    try:
+        if "--diagnostic-self-test" in sys.argv:
+            from PySide6.QtCore import qWarning
+            qWarning("fakeRemote diagnostic Qt handler self-test")
+            viewport = NativeVNCViewport()
+            diag("app.self_test_passed", viewport=viewport.diagnostic_snapshot())
+            viewport.disconnect_vnc()
+            return
+        win = FakeRemoteViewer()
+        win.show()
+        result = app.exec()
+        diag("app.exit", code=result)
+    except BaseException as exc:
+        diag_exception("app.fatal", exc)
+        raise
+    finally:
+        if DIAGNOSTICS_ACTIVE:
+            qInstallMessageHandler(previous_qt_handler)
+        shutdown_diagnostics()
+    sys.exit(result)
 
 
 if __name__ == "__main__":

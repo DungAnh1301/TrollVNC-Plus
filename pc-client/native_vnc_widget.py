@@ -10,6 +10,7 @@ from PySide6.QtGui import QImage, QPainter, QColor, qRgb
 from PySide6.QtWidgets import QWidget
 
 from h264_stream_client import H264StreamClient
+from diagnostic_log import diag, diag_exception, device_tag, new_session_id
 
 # RFB Encodings
 ENC_RAW = 0
@@ -71,26 +72,30 @@ def qt_event_to_keysym(event) -> int | None:
     return None
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _recv_exact(sock: socket.socket, n: int, progress_cb=None) -> bytes:
     buf = bytearray(n)
     view = memoryview(buf)
     got = 0
+    if progress_cb is not None:
+        progress_cb(0, n)
     while got < n:
         r = sock.recv_into(view[got:])
         if r <= 0:
             raise ConnectionError("RFB socket closed")
         got += r
+        if progress_cb is not None:
+            progress_cb(got, n)
     return bytes(buf)
 
 
-def _read_compact_len(sock: socket.socket) -> int:
-    b0 = _recv_exact(sock, 1)[0]
+def _read_compact_len(sock: socket.socket, progress_cb=None) -> int:
+    b0 = _recv_exact(sock, 1, progress_cb)[0]
     length = b0 & 0x7F
     if b0 & 0x80:
-        b1 = _recv_exact(sock, 1)[0]
+        b1 = _recv_exact(sock, 1, progress_cb)[0]
         length |= (b1 & 0x7F) << 7
         if b1 & 0x80:
-            b2 = _recv_exact(sock, 1)[0]
+            b2 = _recv_exact(sock, 1, progress_cb)[0]
             length |= b2 << 14
     return length
 
@@ -129,6 +134,7 @@ class NativeRFBClient:
         self._on_connected = on_connected_cb
         self._on_disconnected = on_disconnected_cb
 
+        self._session_lock = threading.Lock()
         self._stop = threading.Event()
         self._send_q: queue.Queue = queue.Queue()
         self._fb_lock = threading.Lock()
@@ -141,6 +147,57 @@ class NativeRFBClient:
         self._held_keys: set[int] = set()
         self._zstreams = [zlib.decompressobj() for _ in range(4)]
         self._stat_frames = 0
+        self._diag_session_id = None
+        self._diag_rx_session_id = None
+        self._diag_tx_session_id = None
+        self._diag_state = {}
+        self._diag_attempts = []
+        self._diag_local = threading.local()
+
+    def diagnostic_callback_session_id(self):
+        return getattr(self._diag_local, "session_id", None)
+
+    def diagnostic_snapshot(self) -> dict:
+        try:
+            return self._diagnostic_snapshot()
+        except Exception as exc:
+            diag_exception("rfb.snapshot_failed", exc)
+            return {"session_id": self._diag_session_id, "snapshot_error_type": type(exc).__name__}
+
+    def _diagnostic_snapshot(self) -> dict:
+        now = time.monotonic()
+        state = dict(self._diag_state)
+        for key in ("started", "last_receive", "last_frame", "last_input_event",
+                    "last_input_sent", "rx_stage_since", "tx_stage_since", "read_started"):
+            value = state.pop(key, None)
+            state[key + "_age_s"] = round(now - value, 3) if value is not None else None
+        state.update(session_id=self._diag_session_id, rx_session_id=self._diag_rx_session_id,
+                     tx_session_id=self._diag_tx_session_id, connected=self.connected,
+                     socket_present=self._sock is not None, stop_set=self._stop.is_set(),
+                     queue_depth=self._send_q.qsize(), framebuffer_size=[self._fb_w, self._fb_h],
+                     rx_thread_alive=bool(self._rx_thread and self._rx_thread.is_alive()),
+                     tx_thread_alive=bool(self._tx_thread and self._tx_thread.is_alive()),
+                     rx_session_mismatch=self._diag_rx_session_id not in (None, self._diag_session_id),
+                     tx_session_mismatch=self._diag_tx_session_id not in (None, self._diag_session_id),
+                     recent_threads=[{"session_id": sid, "rx_alive": th.is_alive(),
+                                      "tx_alive": st.get("tx_alive", False), "rx_stage": st.get("rx_stage"),
+                                      "tx_stage": st.get("tx_stage")}
+                                     for sid, st, th in list(self._diag_attempts)])
+        return state
+
+    @staticmethod
+    def _diag_stage(state, channel, stage):
+        state[channel + "_stage"] = stage
+        state[channel + "_stage_since"] = time.monotonic()
+
+    def _diag_input_event(self, kind):
+        state = self._diag_state
+        state["input_events_total"] = state.get("input_events_total", 0) + 1
+        key = "input_events_" + kind
+        state[key] = state.get(key, 0) + 1
+        state["last_input_event"] = time.monotonic()
+        if self._stop.is_set():
+            state["input_events_while_stopped"] = state.get("input_events_while_stopped", 0) + 1
 
     def consume_stats(self) -> tuple[int, int, float]:
         f = self._stat_frames
@@ -153,6 +210,10 @@ class NativeRFBClient:
     @property
     def connected(self) -> bool:
         return self._sock is not None and not self._stop.is_set()
+
+    @property
+    def running(self) -> bool:
+        return bool(self._rx_thread and self._rx_thread.is_alive() and not self._stop.is_set())
 
     @property
     def fb_size(self) -> tuple[int, int]:
@@ -173,19 +234,31 @@ class NativeRFBClient:
 
     def start(self, host: str, port: int, is_usb: bool = True):
         self.stop()
-        self._stop.clear()
-        self._send_q = queue.Queue()
+        sid = new_session_id("rfb")
+        state = {"started": time.monotonic(), "rx_stage": "scheduled", "tx_stage": "not_started",
+                 "frames_total": 0, "receive_bytes_total": 0, "messages_total": 0,
+                 "input_sent_batches_total": 0, "input_sent_bytes_total": 0}
+        with self._session_lock:
+            self._diag_session_id = sid
+            self._diag_state = state
+            self._stop = threading.Event()
+            self._send_q = queue.Queue()
+        diag("rfb.start", session_id=sid, host=host, port=port, mode="usb" if is_usb else "wifi",
+             previous_rx_threads_alive=any(th.is_alive() for _, _, th in self._diag_attempts))
         self._held_keys.clear()
         self._rx_thread = threading.Thread(
-            target=self._run, args=(host, port, is_usb), daemon=True
+            target=self._run, args=(host, port, is_usb, sid, state, self._stop, self._send_q), daemon=True
         )
+        self._diag_attempts = (self._diag_attempts + [(sid, state, self._rx_thread)])[-8:]
         self._rx_thread.start()
 
     def stop(self):
-        self._stop.set()
-        self._send_q.put(None)
-        sock = self._sock
-        self._sock = None
+        diag("rfb.stop_requested", **self.diagnostic_snapshot())
+        with self._session_lock:
+            self._stop.set()
+            self._send_q.put(None)
+            sock = self._sock
+            self._sock = None
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -197,6 +270,7 @@ class NativeRFBClient:
                 pass
 
     def send_pointer(self, button_mask: int, x: int, y: int):
+        self._diag_input_event("pointer")
         if self._stop.is_set() or self._fb_w <= 0 or self._fb_h <= 0:
             return
         x = max(0, min(x, self._fb_w - 1))
@@ -204,6 +278,7 @@ class NativeRFBClient:
         self._send_q.put(struct.pack(">BBHH", 5, button_mask & 0xFF, x, y))
 
     def send_key(self, keysym: int, down: bool):
+        self._diag_input_event("key")
         if self._stop.is_set():
             return
         if down:
@@ -213,6 +288,7 @@ class NativeRFBClient:
         self._send_q.put(struct.pack(">BBHI", 4, 1 if down else 0, 0, keysym & 0xFFFFFFFF))
 
     def release_modifiers(self):
+        self._diag_input_event("release_modifiers")
         if self._stop.is_set():
             return
         for ks in list(self._held_keys):
@@ -222,25 +298,58 @@ class NativeRFBClient:
             self._send_q.put(struct.pack(">BBHI", 4, 0, 0, ks))
 
     def request_full_refresh(self):
+        self._diag_input_event("refresh")
         if not self._stop.is_set() and self._fb_w > 0 and self._fb_h > 0:
             self._send_q.put(struct.pack(">BBHHHH", 3, 0, 0, 0, self._fb_w, self._fb_h))
 
-    def _tx_loop(self, sock: socket.socket):
+    def _tx_loop(self, sock: socket.socket, sid, state, stop, send_q):
+        if stop.is_set():
+            return
+        self._diag_tx_session_id = sid
+        self._diag_local.session_id = sid
+        state["tx_alive"] = True
+        diag("rfb.tx_thread_begin", session_id=sid, current_session_id=self._diag_session_id)
         try:
-            while not self._stop.is_set():
-                pkt = self._send_q.get()
+            while not stop.is_set():
+                self._diag_stage(state, "tx", "queue_wait")
+                pkt = send_q.get()
                 if pkt is None:
                     break
                 # Coalesce consecutive pointer moves without dropping button changes
                 batch = bytearray(pkt)
-                while not self._send_q.empty():
-                    nxt = self._send_q.get_nowait()
+                while not send_q.empty():
+                    nxt = send_q.get_nowait()
                     if nxt is None:
                         return
                     batch.extend(nxt)
+                self._diag_stage(state, "tx", "socket_send")
                 sock.sendall(batch)
-        except OSError:
-            pass
+                state["last_input_sent"] = time.monotonic()
+                state["input_sent_bytes_total"] += len(batch)
+                state["input_sent_batches_total"] += 1
+                if state["input_sent_batches_total"] == 1:
+                    diag("rfb.tx_first_batch_sent", session_id=sid, byte_count=len(batch))
+        except OSError as exc:
+            state["tx_error_type"] = type(exc).__name__
+            diag_exception("rfb.tx_exception", exc, session_id=sid, current_session_id=self._diag_session_id,
+                           stage=state.get("tx_stage"), stop_set=stop.is_set(),
+                           reason_code="tx_failed_while_stopping" if stop.is_set() else "tx_channel_failed")
+        except Exception as exc:
+            state["tx_error_type"] = type(exc).__name__
+            diag_exception("rfb.tx_unexpected_exception", exc, session_id=sid,
+                           current_session_id=self._diag_session_id, stage=state.get("tx_stage"))
+            raise
+        finally:
+            state["tx_alive"] = False
+            if not stop.is_set() and state.get("tx_error_type"):
+                # Wake the blocked receiver so it can report a single disconnect.
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            diag("rfb.tx_thread_end", session_id=sid, current_session_id=self._diag_session_id,
+                 stale_session=sid != self._diag_session_id, stage=state.get("tx_stage"), stop_set=stop.is_set())
+            self._diag_stage(state, "tx", "ended")
 
     def _init_fb(self, w: int, h: int):
         with self._fb_lock:
@@ -250,10 +359,31 @@ class NativeRFBClient:
             self._fb.fill(Qt.black)
         self._on_resize(w, h)
 
-    def _run(self, host: str, port: int, is_usb: bool):
+    def _run(self, host: str, port: int, is_usb: bool, sid, state, stop, send_q):
+        if stop.is_set():
+            return
         reason = "disconnected"
+        reason_code = "loop_stopped"
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._diag_rx_session_id = sid
+        self._diag_local.session_id = sid
+        diag("rfb.rx_thread_begin", session_id=sid, current_session_id=self._diag_session_id)
+
+        def _read_progress(got, expected):
+            previous = state.get("read_received_bytes", 0) if got else 0
+            state["read_expected_bytes"] = expected
+            state["read_received_bytes"] = got
+            if not got:
+                state["read_started"] = time.monotonic()
+            else:
+                state["last_receive"] = time.monotonic()
+                state["receive_bytes_total"] += got - previous
+
+        def _receive(n):
+            return _recv_exact(sock, n, _read_progress)
+
         try:
+            self._diag_stage(state, "rx", "socket_open")
             sock.settimeout(4.0)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             try:
@@ -265,35 +395,46 @@ class NativeRFBClient:
             except OSError:
                 pass
             sock.connect((host, port))
-            self._sock = sock
+            with self._session_lock:
+                if stop.is_set():
+                    return
+                self._sock = sock
+            diag("rfb.socket_open_ok", session_id=sid, current_session_id=self._diag_session_id,
+                 host=host, port=port)
 
             # 1. RFB handshake
-            ver = _recv_exact(sock, 12)
+            self._diag_stage(state, "rx", "handshake_version")
+            ver = _receive(12)
             if not ver.startswith(b"RFB "):
                 raise ConnectionError("Invalid RFB header")
             sock.sendall(b"RFB 003.008\n")
 
-            nsec = _recv_exact(sock, 1)[0]
+            self._diag_stage(state, "rx", "handshake_security")
+            nsec = _receive(1)[0]
             if nsec == 0:
                 raise ConnectionError("Server rejected connection")
-            sec_types = _recv_exact(sock, nsec)
+            sec_types = _receive(nsec)
             if 1 not in sec_types:
                 raise ConnectionError(f"Unsupported RFB security types: {list(sec_types)}")
             sock.sendall(b"\x01")
-            auth_res = struct.unpack(">I", _recv_exact(sock, 4))[0]
+            auth_res = struct.unpack(">I", _receive(4))[0]
             if auth_res != 0:
                 raise ConnectionError("RFB authentication failed")
 
             # 2. ClientInit (shared=1) & ServerInit
             sock.sendall(b"\x01")
-            init = _recv_exact(sock, 24)
+            self._diag_stage(state, "rx", "handshake_server_init")
+            init = _receive(24)
             fb_w, fb_h = struct.unpack(">HH", init[0:4])
             name_len = struct.unpack(">I", init[20:24])[0]
             if name_len > 0:
-                _recv_exact(sock, name_len)
+                _receive(name_len)
 
+            if stop.is_set():
+                return
             self._zstreams = [zlib.decompressobj() for _ in range(4)]
             self._init_fb(fb_w, fb_h)
+            diag("rfb.resize", session_id=sid, size=[fb_w, fb_h], initial=True)
 
             # 3. SetPixelFormat: 32bpp RGB32 (BGRA little-endian -> matches QImage.Format_RGB32 natively!)
             pf = struct.pack(
@@ -318,27 +459,40 @@ class NativeRFBClient:
             sock.sendall(enc_pkt)
 
             sock.settimeout(None)
-            self._tx_thread = threading.Thread(target=self._tx_loop, args=(sock,), daemon=True)
+            if stop.is_set():
+                return
+            self._tx_thread = threading.Thread(target=self._tx_loop, args=(sock, sid, state, stop, send_q), daemon=True)
             self._tx_thread.start()
 
+            self._diag_stage(state, "rx", "connected_callback")
+            diag("rfb.connected_callback", session_id=sid, current_session_id=self._diag_session_id,
+                 size=[fb_w, fb_h], encodings=encs, read_timeout_s=None)
             self._on_connected(fb_w, fb_h)
 
             # Request initial full framebuffer
-            self._send_q.put(struct.pack(">BBHHHH", 3, 0, 0, 0, self._fb_w, self._fb_h))
+            send_q.put(struct.pack(">BBHHHH", 3, 0, 0, 0, self._fb_w, self._fb_h))
 
             # 5. Main RFB Server -> Client message loop
-            while not self._stop.is_set():
-                mtype = _recv_exact(sock, 1)[0]
+            while not stop.is_set():
+                self._diag_stage(state, "rx", "read_message_type")
+                mtype = _receive(1)[0]
+                state["messages_total"] += 1
+                state["last_message_type"] = mtype
                 if mtype == 0:  # FramebufferUpdate
-                    _recv_exact(sock, 1)  # padding
-                    nrects = struct.unpack(">H", _recv_exact(sock, 2))[0]
+                    self._diag_stage(state, "rx", "read_update_header")
+                    _receive(1)  # padding
+                    nrects = struct.unpack(">H", _receive(2))[0]
                     for _ in range(nrects):
-                        rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _recv_exact(sock, 12))
+                        self._diag_stage(state, "rx", "read_rectangle_header")
+                        rx, ry, rw, rh, enc = struct.unpack(">HHHHi", _receive(12))
+                        state["last_encoding"] = enc
+                        self._diag_stage(state, "rx", "read_decode_rectangle")
                         if enc == ENC_DESKTOP_SIZE:
                             if rw > 0 and rh > 0:
                                 self._init_fb(rw, rh)
+                                diag("rfb.resize", session_id=sid, size=[rw, rh], initial=False)
                         elif enc == ENC_RAW:
-                            raw = _recv_exact(sock, rw * rh * 4)
+                            raw = _receive(rw * rh * 4)
                             patch = QImage(raw, rw, rh, rw * 4, QImage.Format_RGB32)
                             with self._fb_lock:
                                 if self._fb is not None:
@@ -346,7 +500,7 @@ class NativeRFBClient:
                                     p.drawImage(rx, ry, patch)
                                     p.end()
                         elif enc == ENC_COPYRECT:
-                            sx, sy = struct.unpack(">HH", _recv_exact(sock, 4))
+                            sx, sy = struct.unpack(">HH", _receive(4))
                             with self._fb_lock:
                                 if self._fb is not None:
                                     sub = self._fb.copy(sx, sy, rw, rh)
@@ -354,49 +508,81 @@ class NativeRFBClient:
                                     p.drawImage(rx, ry, sub)
                                     p.end()
                         elif enc == ENC_TIGHT:
-                            self._decode_tight_rect(sock, rx, ry, rw, rh)
+                            self._decode_tight_rect(sock, rx, ry, rw, rh, _read_progress)
                         else:
                             raise ConnectionError(f"Unsupported RFB encoding: {enc}")
 
                     # Pipeline next incremental update BEFORE notifying UI so iPhone encodes next frame in parallel
-                    self._send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
+                    if stop.is_set():
+                        return
+                    send_q.put(struct.pack(">BBHHHH", 3, 1, 0, 0, self._fb_w, self._fb_h))
                     self._stat_frames += 1
+                    state["frames_total"] += 1
+                    state["last_frame"] = time.monotonic()
+                    if state["frames_total"] == 1:
+                        diag("rfb.first_frame", session_id=sid, current_session_id=self._diag_session_id,
+                             rectangle_count=nrects, elapsed_ms=round((time.monotonic() - state["started"]) * 1000, 2))
+                    self._diag_stage(state, "rx", "frame_callback")
                     self._on_frame()
 
                 elif mtype == 1:  # SetColorMapEntries
-                    _recv_exact(sock, 3)
-                    ncolors = struct.unpack(">H", _recv_exact(sock, 2))[0]
-                    _recv_exact(sock, ncolors * 6)
+                    _receive(3)
+                    ncolors = struct.unpack(">H", _receive(2))[0]
+                    _receive(ncolors * 6)
                 elif mtype == 2:  # Bell
                     pass
                 elif mtype == 3:  # ServerCutText (ignored — handled by UTF-8 USB Media API)
-                    _recv_exact(sock, 3)
-                    tlen = struct.unpack(">I", _recv_exact(sock, 4))[0]
+                    _receive(3)
+                    tlen = struct.unpack(">I", _receive(4))[0]
                     if tlen > 0:
-                        _recv_exact(sock, tlen)
+                        _receive(tlen)
                 else:
                     raise ConnectionError(f"Unknown RFB server message: {mtype}")
         except Exception as e:
             reason = str(e)
+            reason_code = "rx_failed_while_stopping" if stop.is_set() else "rfb_session_failed"
+            state["rx_error_type"] = type(e).__name__
+            diag_exception("rfb.rx_exception", e, session_id=sid, current_session_id=self._diag_session_id,
+                           stage=state.get("rx_stage"), reason_code=reason_code, stop_set=stop.is_set(),
+                           read_expected_bytes=state.get("read_expected_bytes"),
+                           read_received_bytes=state.get("read_received_bytes"))
         finally:
-            self._stop.set()
-            self._send_q.put(None)
-            self._sock = None
+            diag("rfb.rx_thread_end", session_id=sid, current_session_id=self._diag_session_id,
+                 stale_session=sid != self._diag_session_id, socket_is_current=self._sock is sock,
+                 reason_code=reason_code, stage=state.get("rx_stage"), frames_total=state["frames_total"])
+            self._diag_stage(state, "rx", "cleanup")
+            # A late connect/close from an earlier attempt must not stop its replacement.
+            with self._session_lock:
+                notify = stop is self._stop and not stop.is_set()
+                stop.set()
+                send_q.put(None)
+                if self._sock is sock:
+                    self._sock = None
             try:
                 sock.close()
             except OSError:
                 pass
-            self._on_disconnected(reason)
+            diag("rfb.disconnected_callback", session_id=sid, current_session_id=self._diag_session_id,
+                 stale_session=sid != self._diag_session_id, reason_code=reason_code, forwarded=notify)
+            self._diag_stage(state, "rx", "disconnected_callback")
+            try:
+                if notify:
+                    self._on_disconnected(reason)
+            except Exception as exc:
+                diag_exception("rfb.disconnected_callback_exception", exc, session_id=sid)
+                raise
+            finally:
+                self._diag_stage(state, "rx", "ended")
 
-    def _decode_tight_rect(self, sock: socket.socket, rx: int, ry: int, rw: int, rh: int):
-        cc = _recv_exact(sock, 1)[0]
+    def _decode_tight_rect(self, sock: socket.socket, rx: int, ry: int, rw: int, rh: int, progress_cb=None):
+        cc = _recv_exact(sock, 1, progress_cb)[0]
         for i in range(4):
             if cc & (1 << i):
                 self._zstreams[i] = zlib.decompressobj()
 
         sub = (cc >> 4) & 0x0F
         if sub == 0x08:  # FillCompression (3-byte TPIXEL RGB)
-            rgb = _recv_exact(sock, 3)
+            rgb = _recv_exact(sock, 3, progress_cb)
             col = QColor(rgb[0], rgb[1], rgb[2])
             with self._fb_lock:
                 if self._fb is not None:
@@ -406,8 +592,8 @@ class NativeRFBClient:
             return
 
         if sub == 0x09:  # JpegCompression
-            jlen = _read_compact_len(sock)
-            jdata = _recv_exact(sock, jlen)
+            jlen = _read_compact_len(sock, progress_cb)
+            jdata = _recv_exact(sock, jlen, progress_cb)
             img = QImage.fromData(jdata, "JPG")
             if not img.isNull():
                 with self._fb_lock:
@@ -423,13 +609,13 @@ class NativeRFBClient:
         # BasicCompression
         stream_id = (cc >> 4) & 0x03
         read_filter = bool(cc & 0x40)
-        filter_id = _recv_exact(sock, 1)[0] if read_filter else 0
+        filter_id = _recv_exact(sock, 1, progress_cb)[0] if read_filter else 0
 
         palette = None
         num_colors = 0
         if filter_id == 1:  # PaletteFilter
-            num_colors = _recv_exact(sock, 1)[0] + 1
-            pal_bytes = _recv_exact(sock, num_colors * 3)
+            num_colors = _recv_exact(sock, 1, progress_cb)[0] + 1
+            pal_bytes = _recv_exact(sock, num_colors * 3, progress_cb)
             palette = [
                 qRgb(pal_bytes[i * 3], pal_bytes[i * 3 + 1], pal_bytes[i * 3 + 2])
                 for i in range(num_colors)
@@ -441,10 +627,10 @@ class NativeRFBClient:
             raise ConnectionError(f"Unknown Tight filter: {filter_id}")
 
         if uncomp_len < 12:
-            raw = _recv_exact(sock, uncomp_len)
+            raw = _recv_exact(sock, uncomp_len, progress_cb)
         else:
-            clen = _read_compact_len(sock)
-            cdata = _recv_exact(sock, clen)
+            clen = _read_compact_len(sock, progress_cb)
+            cdata = _recv_exact(sock, clen, progress_cb)
             raw = self._zstreams[stream_id].decompress(cdata)
 
         if filter_id == 1 and palette is not None:
@@ -536,36 +722,111 @@ class NativeVNCViewport(QWidget):
         self._h264_watchdog = QTimer(self)
         self._h264_watchdog.setSingleShot(True)
         self._h264_watchdog.timeout.connect(self._on_h264_watchdog_timeout)
+        self._diag_session_id = None
+        self._diag_connect_started = None
+        self._diag_last_frame = None
+        self._diag_last_paint = None
+        self._diag_frames_total = 0
+        self._diag_paints_total = 0
+        self._diag_source_frames = {"rfb": 0, "h264": 0}
+        self._diag_last_callback_session_id = None
+        self._diag_connected_notice = None
+        self._diag_fallback_failed = False
+        diag("viewport.created", h264_available=self._h264_client is not None)
+
+    def diagnostic_snapshot(self) -> dict:
+        try:
+            return self._diagnostic_snapshot()
+        except Exception as exc:
+            diag_exception("viewport.snapshot_failed", exc)
+            return {"session_id": self._diag_session_id, "snapshot_error_type": type(exc).__name__}
+
+    def _diagnostic_snapshot(self) -> dict:
+        now = time.monotonic()
+        underlying_connected = self._client.connected
+        fallback_pending = self._h264_falling_back and self._vnc_client.running
+        return {
+            "session_id": self._diag_session_id, "active_protocol": "h264" if self._is_h264_active else "rfb",
+            "connected_result": underlying_connected or fallback_pending,
+            "underlying_connected": underlying_connected, "has_frame": self._has_frame,
+            "fallback_latch": self._h264_falling_back, "fallback_failed_seen": self._diag_fallback_failed,
+            "fallback_reports_connected_without_socket": fallback_pending and not underlying_connected,
+            "watchdog_active": self._h264_watchdog.isActive(),
+            "cooldown_remaining_s": round(max(0.0, self._h264_cooldown_until - now), 3),
+            "connect_age_s": round(now - self._diag_connect_started, 3) if self._diag_connect_started is not None else None,
+            "last_ui_frame_age_s": round(now - self._diag_last_frame, 3) if self._diag_last_frame is not None else None,
+            "last_paint_age_s": round(now - self._diag_last_paint, 3) if self._diag_last_paint is not None else None,
+            "ui_frames_total": self._diag_frames_total, "paints_total": self._diag_paints_total,
+            "source_frame_callbacks": dict(self._diag_source_frames),
+            "last_callback_session_id": self._diag_last_callback_session_id, "paint_pending": self._paint_pending,
+            "rfb": self._vnc_client.diagnostic_snapshot(),
+            "h264": self._h264_client.diagnostic_snapshot() if self._h264_client is not None else None,
+        }
+
+    def _diag_callback(self, protocol, callback, **fields):
+        client = self._h264_client if protocol == "h264" else self._vnc_client
+        source_sid = client.diagnostic_callback_session_id() if client is not None else None
+        client_sid = client._diag_session_id if client is not None else None
+        diag("viewport." + callback, session_id=self._diag_session_id, protocol=protocol,
+             source_session_id=source_sid, client_session_id=client_sid,
+             source_session_mismatch=source_sid not in (None, client_sid),
+             active_protocol="h264" if self._is_h264_active else "rfb",
+             fallback_latch=self._h264_falling_back, **fields)
+
+    def _current_rfb_callback(self) -> bool:
+        source = self._vnc_client.diagnostic_callback_session_id()
+        return not self._is_h264_active and source in (None, self._vnc_client._diag_session_id)
 
     def _on_vnc_frame(self):
-        if not self._is_h264_active:
-            self._frame_ready.emit()
+        if not self._current_rfb_callback():
+            return
+        self._diag_source_frames["rfb"] += 1
+        self._diag_last_callback_session_id = self._vnc_client.diagnostic_callback_session_id()
+        self._frame_ready.emit()
 
     def _on_vnc_resize(self, w: int, h: int):
-        if not self._is_h264_active:
+        current = self._current_rfb_callback()
+        self._diag_callback("rfb", "resize_callback", size=[w, h], forwarded=current)
+        if current:
             self.fb_resized.emit(w, h)
 
     def _on_vnc_conn(self, w: int, h: int):
-        if not self._is_h264_active:
+        current = self._current_rfb_callback()
+        self._diag_callback("rfb", "connected_callback", size=[w, h], forwarded=current)
+        if current:
             self.connected_signal.emit(w, h)
 
     def _on_vnc_disc(self, reason: str):
-        if not self._is_h264_active:
-            self.disconnected_signal.emit(reason)
+        current = self._current_rfb_callback()
+        self._diag_callback("rfb", "disconnected_callback", reason=reason, forwarded=current)
+        if not current:
+            return
+        if self._h264_falling_back:
+            self._h264_falling_back = False
+            self._diag_fallback_failed = True
+            diag("viewport.fallback_failed_latch_cleared", level="WARNING",
+                 reason_code="rfb_disconnected_before_first_frame", **self.diagnostic_snapshot())
+        self.disconnected_signal.emit(reason)
 
     def _on_h264_frame(self):
+        self._diag_source_frames["h264"] += 1
+        if self._h264_client is not None:
+            self._diag_last_callback_session_id = self._h264_client.diagnostic_callback_session_id()
         if self._is_h264_active:
             self._frame_ready.emit()
 
     def _on_h264_resize(self, w: int, h: int):
+        self._diag_callback("h264", "resize_callback", size=[w, h], forwarded=self._is_h264_active)
         if self._is_h264_active:
             self.fb_resized.emit(w, h)
 
     def _on_h264_conn(self, w: int, h: int):
+        self._diag_callback("h264", "connected_callback", size=[w, h], forwarded=self._is_h264_active)
         if self._is_h264_active:
             self.connected_signal.emit(w, h)
 
     def _on_h264_disc(self, reason: str):
+        self._diag_callback("h264", "disconnected_callback", reason=reason, forwarded=self._is_h264_active)
         if self._is_h264_active:
             self.disconnected_signal.emit(reason)
 
@@ -585,6 +846,17 @@ class NativeVNCViewport(QWidget):
         bitrate_kbps: int = 12000,
         **_kwargs,
     ):
+        previous = self.diagnostic_snapshot()
+        self._diag_session_id = new_session_id("viewport")
+        self._diag_connect_started = time.monotonic()
+        self._diag_last_frame = None
+        self._diag_frames_total = 0
+        self._diag_source_frames = {"rfb": 0, "h264": 0}
+        self._diag_connected_notice = None
+        self._diag_fallback_failed = False
+        diag("viewport.connect_requested", session_id=self._diag_session_id, host=host, port=port,
+             mode="usb" if is_usb else "wifi", requested_h264=use_h264, usb_device_id=usb_device_id,
+             device=device_tag(usb_udid), bitrate_kbps=bitrate_kbps, previous=previous)
         self._has_frame = False
         self._button_mask = 0
         self._h264_falling_back = False
@@ -594,6 +866,8 @@ class NativeVNCViewport(QWidget):
         self.update()
         # If H.264 recently stalled with 0 frames, skip straight to VNC during cooldown
         if use_h264 and time.monotonic() < self._h264_cooldown_until:
+            diag("viewport.h264_cooldown_skip", session_id=self._diag_session_id,
+                 remaining_s=round(self._h264_cooldown_until - time.monotonic(), 3))
             use_h264 = False
         if use_h264 and self._h264_client is not None:
             self._is_h264_active = True
@@ -611,26 +885,37 @@ class NativeVNCViewport(QWidget):
             # If H.264 stream stalls with 0 frames for 1.5s (e.g. iOS VideoToolbox session invalidated),
             # seamlessly fall back to classic VNC (5901) so the screen never hangs black.
             self._h264_watchdog.start(1500)
+            diag("viewport.h264_watchdog_started", session_id=self._diag_session_id, timeout_ms=1500,
+                 h264_session_id=self._h264_client._diag_session_id)
         else:
             self._is_h264_active = False
             if self._h264_client is not None:
                 self._h264_client.stop()
             self._client = self._vnc_client
             self._vnc_client.start(host, port, is_usb=is_usb)
+            diag("viewport.rfb_selected", session_id=self._diag_session_id,
+                 rfb_session_id=self._vnc_client._diag_session_id)
 
     def _on_h264_watchdog_timeout(self):
+        diag("viewport.h264_watchdog_fired", **self.diagnostic_snapshot())
         if not self._is_h264_active or self._has_frame or not self._h264_fallback_params:
+            diag("viewport.h264_watchdog_ignored", session_id=self._diag_session_id,
+                 reason_code="mode_changed_or_frame_seen_or_no_fallback_params")
             return
         host, port, is_usb = self._h264_fallback_params
         self._h264_falling_back = True
         self._h264_cooldown_until = time.monotonic() + 60.0
         self._is_h264_active = False
+        diag("viewport.fallback_begin", level="WARNING", session_id=self._diag_session_id,
+             reason_code="no_first_h264_frame_before_watchdog", fallback_latch=True, cooldown_s=60)
         if self._h264_client is not None:
             self._h264_client.stop()
         self._client = self._vnc_client
         self._placeholder_text = "H.264 tạm treo — đang chuyển sang VNC..."
         self.update()
         self._vnc_client.start(host, port, is_usb=is_usb)
+        diag("viewport.fallback_rfb_started", session_id=self._diag_session_id,
+             rfb_session_id=self._vnc_client._diag_session_id)
 
     def has_frame(self) -> bool:
         return self._has_frame
@@ -652,6 +937,7 @@ class NativeVNCViewport(QWidget):
         return self._client.consume_stats()
 
     def disconnect_vnc(self):
+        diag("viewport.disconnect_requested", **self.diagnostic_snapshot())
         self._h264_watchdog.stop()
         self._h264_falling_back = False
         self._h264_fallback_params = None
@@ -663,7 +949,13 @@ class NativeVNCViewport(QWidget):
         self.update()
 
     def is_connected(self) -> bool:
-        return self._client.connected or self._h264_falling_back
+        underlying = self._client.connected
+        fallback_pending = self._h264_falling_back and self._vnc_client.running
+        notice = (self._diag_session_id, bool(self._h264_falling_back), underlying, self._diag_fallback_failed)
+        if fallback_pending and not underlying and notice != self._diag_connected_notice:
+            self._diag_connected_notice = notice
+            diag("viewport.fallback_pending", reason_code="rfb_worker_connecting", **self.diagnostic_snapshot())
+        return underlying or fallback_pending
 
     def release_modifiers(self):
         self._client.release_modifiers()
@@ -672,6 +964,16 @@ class NativeVNCViewport(QWidget):
         return self._client.snapshot_image()
 
     def _on_frame_ready(self):
+        first = not self._has_frame
+        self._diag_frames_total += 1
+        self._diag_last_frame = time.monotonic()
+        if first:
+            diag("viewport.first_ui_frame", session_id=self._diag_session_id,
+                 active_protocol="h264" if self._is_h264_active else "rfb",
+                 source_session_id=self._diag_last_callback_session_id, watchdog_active=self._h264_watchdog.isActive(),
+                 fallback_latch=self._h264_falling_back,
+                 elapsed_ms=round((time.monotonic() - self._diag_connect_started) * 1000, 2)
+                 if self._diag_connect_started is not None else None)
         if self._h264_watchdog.isActive():
             self._h264_watchdog.stop()
         self._h264_falling_back = False
@@ -702,6 +1004,8 @@ class NativeVNCViewport(QWidget):
         return max(0, min(fx, fw - 1)), max(0, min(fy, fh - 1))
 
     def paintEvent(self, event):
+        self._diag_paints_total += 1
+        self._diag_last_paint = time.monotonic()
         self._paint_pending = False
         p = QPainter(self)
         p.fillRect(self.rect(), QColor("#000000"))

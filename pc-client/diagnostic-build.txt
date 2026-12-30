@@ -1,0 +1,2 @@
+Temporary fakeRemote desktop connection diagnostics build.
+Automatic background updating is paused so this build remains installed during reproduction.

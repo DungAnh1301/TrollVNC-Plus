@@ -16,6 +16,7 @@ import concurrent.futures
 from pathlib import Path
 
 import requests
+from diagnostic_log import diag, diag_exception, device_tag, new_session_id
 from PySide6.QtCore import Qt, QThread, Signal, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PySide6.QtWidgets import (
@@ -98,6 +99,28 @@ def format_bytes(num: float) -> str:
 # ---------------------------------------------------------------------------
 
 def _usbmux_rpc(payload_dict: dict, timeout: float = 3.0) -> tuple[socket.socket, dict]:
+    rpc_id = new_session_id("mux")
+    started = time.perf_counter()
+    fields = {
+        "rpc_id": rpc_id,
+        "message_type": payload_dict.get("MessageType"),
+        "device_id": payload_dict.get("DeviceID"),
+        "remote_port": socket.ntohs(payload_dict["PortNumber"]) if "PortNumber" in payload_dict else None,
+        "timeout_s": timeout,
+    }
+    diag("usbmux.rpc.start", level="DEBUG", **fields)
+    try:
+        result = _usbmux_rpc_impl(payload_dict, timeout)
+    except Exception as exc:
+        diag_exception("usbmux.rpc.error", exc, elapsed_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
+        raise
+    diag("usbmux.rpc.complete", level="DEBUG",
+         result_code=result[1].get("Number") if isinstance(result[1], dict) else None,
+         elapsed_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
+    return result
+
+
+def _usbmux_rpc_impl(payload_dict: dict, timeout: float = 3.0) -> tuple[socket.socket, dict]:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -138,8 +161,11 @@ def usbmux_list_usb_devices() -> list[dict]:
                         "udid": props.get("SerialNumber") or props.get("UDID") or str(dev.get("DeviceID")),
                     }
                 )
+        diag("usbmux.list.complete", level="DEBUG", device_count=len(out),
+             devices=[{"device_id": d.get("device_id"), "device_tag": device_tag(d.get("udid"))} for d in out])
         return out
-    except Exception:
+    except Exception as exc:
+        diag_exception("usbmux.list.error", exc)
         return []
 
 
@@ -155,14 +181,18 @@ def usbmux_connect_device(device_id: int, remote_port: int, timeout: float = 4.0
         timeout=timeout,
     )
     if resp.get("Number", -1) != 0:
+        diag("usbmux.connect.rejected", level="WARNING", device_id=device_id, remote_port=remote_port,
+             result_code=resp.get("Number", -1))
         s.close()
         raise ConnectionRefusedError(f"usbmuxd connect port {remote_port} failed: {resp}")
     s.settimeout(None)
     try:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
-    except OSError:
-        pass
+    except OSError as exc:
+        diag("usbmux.connect.socket_option_error", level="DEBUG", device_id=device_id,
+             remote_port=remote_port, error_type=type(exc).__name__, errno=exc.errno)
+    diag("usbmux.connect.complete", level="DEBUG", device_id=device_id, remote_port=remote_port)
     return s
 
 
@@ -170,6 +200,8 @@ class USBPortForwarder:
     """Forwards a local 127.0.0.1:<local_port> TCP listener directly to iPhone via USB usbmuxd."""
 
     def __init__(self, device_id: int, remote_port: int, rfb_fix_ctrl: bool = False, udid: str | None = None):
+        self._diag_id = new_session_id("forward")
+        self._diag_started = time.perf_counter()
         self.device_id = device_id
         self.udid = udid
         self.remote_port = remote_port
@@ -182,6 +214,9 @@ class USBPortForwarder:
         self._srv.listen(32)
         self._srv.settimeout(1.0)
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        diag("usb.forwarder.open", forwarder_id=self._diag_id, device_id=self.device_id,
+             device_tag=device_tag(self.udid), local_port=self.local_port, remote_port=self.remote_port,
+             rfb_fix_ctrl=self.rfb_fix_ctrl)
         self._thread.start()
 
     @staticmethod
@@ -194,56 +229,74 @@ class USBPortForwarder:
             buf.extend(chunk)
         return bytes(buf)
 
-    def _pipe(self, src: socket.socket, dst: socket.socket):
+    def _pipe(self, src: socket.socket, dst: socket.socket, pipe_id: str | None = None, direction: str = "unknown"):
         buf = bytearray(262144)
         view = memoryview(buf)
+        total_bytes = 0
+        started = time.perf_counter()
+        reason = "stopped"
         try:
             while not self._stop.is_set():
                 n = src.recv_into(view)
                 if n <= 0:
+                    reason = "eof"
                     break
                 dst.sendall(view[:n])
-        except OSError:
-            pass
+                total_bytes += n
+        except OSError as exc:
+            reason = "socket_error"
+            diag_exception("usb.pipe.error", exc, forwarder_id=self._diag_id, pipe_id=pipe_id,
+                           direction=direction, bytes_forwarded=total_bytes, stopping=self._stop.is_set())
         finally:
+            diag("usb.pipe.complete", forwarder_id=self._diag_id, pipe_id=pipe_id, direction=direction,
+                 bytes_forwarded=total_bytes, reason=reason, elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
             try:
                 dst.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
 
-    def _pipe_rfb_client_to_server(self, cfd: socket.socket, ufd: socket.socket):
+    def _pipe_rfb_client_to_server(self, cfd: socket.socket, ufd: socket.socket, pipe_id: str | None = None, direction: str = "client_to_device"):
         """
         Pass RFB client->server stream while fixing Windows TightVNC Ctrl+A..Z control codes
         (keysym 0x01..0x1A -> 'a'..'z') and suppressing legacy Latin-1 ClientCutText
         so our instant UTF-8 USB clipboard is never overwritten.
         """
+        total_bytes = 0
+        suppressed_bytes = 0
+        started = time.perf_counter()
+
+        def send(data):
+            nonlocal total_bytes
+            ufd.sendall(data)
+            total_bytes += len(data)
+
         try:
             # 1. Client ProtocolVersion (12 bytes: "RFB 003.008\n")
             ver = self._recv_exact(cfd, 12)
             if len(ver) < 12:
                 return
-            ufd.sendall(ver)
+            send(ver)
 
             # 2. Security type selection (1 byte)
             sec = self._recv_exact(cfd, 1)
             if len(sec) < 1:
                 return
-            ufd.sendall(sec)
+            send(sec)
             sec_type = sec[0]
             if sec_type == 2:
                 chal = self._recv_exact(cfd, 16)
                 if len(chal) < 16:
                     return
-                ufd.sendall(chal)
+                send(chal)
             elif sec_type != 1:
-                self._pipe(cfd, ufd)
+                self._pipe(cfd, ufd, pipe_id, direction)
                 return
 
             # 3. ClientInit (1 byte)
             cinit = self._recv_exact(cfd, 1)
             if len(cinit) < 1:
                 return
-            ufd.sendall(cinit)
+            send(cinit)
 
             # 4. RFB Client -> Server message loop
             while not self._stop.is_set():
@@ -255,7 +308,7 @@ class USBPortForwarder:
                     rest = self._recv_exact(cfd, 19)
                     if len(rest) < 19:
                         break
-                    ufd.sendall(hdr + rest)
+                    send(hdr + rest)
                 elif mtype == 2:
                     sub = self._recv_exact(cfd, 3)
                     if len(sub) < 3:
@@ -264,12 +317,12 @@ class USBPortForwarder:
                     encs = self._recv_exact(cfd, count * 4)
                     if len(encs) < count * 4:
                         break
-                    ufd.sendall(hdr + sub + encs)
+                    send(hdr + sub + encs)
                 elif mtype == 3:
                     rest = self._recv_exact(cfd, 9)
                     if len(rest) < 9:
                         break
-                    ufd.sendall(hdr + rest)
+                    send(hdr + rest)
                 elif mtype == 4:
                     rest = self._recv_exact(cfd, 7)
                     if len(rest) < 7:
@@ -278,14 +331,14 @@ class USBPortForwarder:
                     ks = struct.unpack(">I", rest[3:7])[0]
                     if 0x01 <= ks <= 0x1A:
                         new_ks = ord("a") + (ks - 1)
-                        ufd.sendall(struct.pack(">BBHI", 4, down, 0, new_ks))
+                        send(struct.pack(">BBHI", 4, down, 0, new_ks))
                     else:
-                        ufd.sendall(hdr + rest)
+                        send(hdr + rest)
                 elif mtype == 5:
                     rest = self._recv_exact(cfd, 5)
                     if len(rest) < 5:
                         break
-                    ufd.sendall(hdr + rest)
+                    send(hdr + rest)
                 elif mtype == 6:
                     sub = self._recv_exact(cfd, 7)
                     if len(sub) < 7:
@@ -293,19 +346,39 @@ class USBPortForwarder:
                     length = struct.unpack(">I", sub[3:7])[0]
                     if length > 0:
                         _ = self._recv_exact(cfd, length)
+                        suppressed_bytes += len(_)
                 else:
-                    ufd.sendall(hdr)
-                    self._pipe(cfd, ufd)
+                    send(hdr)
+                    self._pipe(cfd, ufd, pipe_id, direction)
                     return
-        except OSError:
-            pass
+        except OSError as exc:
+            diag_exception("usb.rfb_pipe.error", exc, forwarder_id=self._diag_id, pipe_id=pipe_id,
+                           bytes_forwarded=total_bytes, stopping=self._stop.is_set())
         finally:
+            diag("usb.rfb_pipe.complete", forwarder_id=self._diag_id, pipe_id=pipe_id, direction=direction,
+                 bytes_forwarded=total_bytes, suppressed_clipboard_bytes=suppressed_bytes,
+                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
             try:
                 ufd.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
 
     def _handle_client(self, cfd: socket.socket):
+        pipe_id = new_session_id("pipe")
+        started = time.perf_counter()
+        diag("usb.forwarder.client.open", forwarder_id=self._diag_id, pipe_id=pipe_id,
+             device_id=self.device_id, device_tag=device_tag(self.udid),
+             local_port=self.local_port, remote_port=self.remote_port)
+        try:
+            self._handle_client_impl(cfd, pipe_id)
+        except Exception as exc:
+            diag_exception("usb.forwarder.client.error", exc, forwarder_id=self._diag_id, pipe_id=pipe_id)
+            raise
+        finally:
+            diag("usb.forwarder.client.close", forwarder_id=self._diag_id, pipe_id=pipe_id,
+                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
+
+    def _handle_client_impl(self, cfd: socket.socket, pipe_id: str):
         cfd.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             cfd.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
@@ -314,7 +387,9 @@ class USBPortForwarder:
             pass
         try:
             ufd = usbmux_connect_device(self.device_id, self.remote_port)
-        except Exception:
+        except Exception as exc:
+            diag_exception("usb.forwarder.connect.error", exc, forwarder_id=self._diag_id, pipe_id=pipe_id,
+                           device_id=self.device_id, device_tag=device_tag(self.udid), remote_port=self.remote_port)
             # USB device_id can change after cable wiggle/replug/sleep -> auto-refresh by UDID
             ufd = None
             usb_devs = usbmux_list_usb_devices()
@@ -324,20 +399,33 @@ class USBPortForwarder:
                     if d.get("udid") == self.udid:
                         cand = d
                         break
-            if cand is None and usb_devs:
+            elif usb_devs:
+                # Only unbound clients may fall back to the first phone.
                 cand = usb_devs[0]
+                diag("usb.forwarder.fallback_first_device", level="WARNING", forwarder_id=self._diag_id,
+                     pipe_id=pipe_id, expected_device_tag=device_tag(self.udid),
+                     selected_device_tag=device_tag(cand.get("udid")), selected_device_id=cand.get("device_id"),
+                     candidate_count=len(usb_devs), remote_port=self.remote_port)
             if cand and cand.get("device_id") is not None:
+                diag("usb.forwarder.device_refresh", forwarder_id=self._diag_id, pipe_id=pipe_id,
+                     previous_device_id=self.device_id, device_id=cand["device_id"],
+                     device_tag=device_tag(cand.get("udid")), remote_port=self.remote_port)
                 self.device_id = cand["device_id"]
                 try:
                     ufd = usbmux_connect_device(self.device_id, self.remote_port)
-                except Exception:
+                except Exception as exc:
+                    diag_exception("usb.forwarder.retry.error", exc, forwarder_id=self._diag_id, pipe_id=pipe_id,
+                                   device_id=self.device_id, remote_port=self.remote_port)
                     ufd = None
             if ufd is None:
+                diag("usb.forwarder.client.no_device", level="WARNING", forwarder_id=self._diag_id,
+                     expected_device_tag=device_tag(self.udid), target_missing=bool(self.udid and cand is None),
+                     pipe_id=pipe_id, candidate_count=len(usb_devs), remote_port=self.remote_port)
                 cfd.close()
                 return
         c2s = self._pipe_rfb_client_to_server if self.rfb_fix_ctrl else self._pipe
-        t1 = threading.Thread(target=c2s, args=(cfd, ufd), daemon=True)
-        t2 = threading.Thread(target=self._pipe, args=(ufd, cfd), daemon=True)
+        t1 = threading.Thread(target=c2s, args=(cfd, ufd, pipe_id, "client_to_device"), daemon=True)
+        t2 = threading.Thread(target=self._pipe, args=(ufd, cfd, pipe_id, "device_to_client"), daemon=True)
         t1.start()
         t2.start()
         t1.join()
@@ -351,11 +439,16 @@ class USBPortForwarder:
                 cfd, _ = self._srv.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                if not self._stop.is_set():
+                    diag_exception("usb.forwarder.accept.error", exc, forwarder_id=self._diag_id)
                 break
             threading.Thread(target=self._handle_client, args=(cfd,), daemon=True).start()
 
     def close(self):
+        diag("usb.forwarder.close", forwarder_id=self._diag_id, device_id=self.device_id,
+             device_tag=device_tag(self.udid), local_port=self.local_port, remote_port=self.remote_port,
+             already_stopping=self._stop.is_set(), elapsed_ms=round((time.perf_counter() - self._diag_started) * 1000, 1))
         self._stop.set()
         try:
             self._srv.close()
@@ -488,6 +581,8 @@ class UploadWorker(QThread):
         self.auto_convert_video = auto_convert_video
         self.via_usb = via_usb
         self.last_error_vi = ""
+        self._diag_id = new_session_id("upload")
+        self._diag_file_index = 0
 
     def _maybe_convert_video(self, path: str) -> tuple[str, bool]:
         ext = Path(path).suffix.lower()
@@ -497,6 +592,8 @@ class UploadWorker(QThread):
 
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
+            diag("upload.convert.unavailable", level="WARNING", upload_id=self._diag_id,
+                 file_index=self._diag_file_index, extension=ext)
             self.log_signal.emit(f"[WARN] Không tìm thấy FFmpeg để chuyển {Path(path).name} sang MP4.")
             return path, False
 
@@ -509,7 +606,12 @@ class UploadWorker(QThread):
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
             tmp_out,
         ]
+        convert_started = time.perf_counter()
+        diag("upload.convert.start", upload_id=self._diag_id, file_index=self._diag_file_index, extension=ext)
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
+        diag("upload.convert.complete", level="INFO" if res.returncode == 0 else "WARNING",
+             upload_id=self._diag_id, file_index=self._diag_file_index, return_code=res.returncode,
+             output_exists=os.path.isfile(tmp_out), elapsed_ms=round((time.perf_counter() - convert_started) * 1000, 1))
         if res.returncode == 0 and os.path.isfile(tmp_out):
             self.log_signal.emit(f"[FFmpeg] Xong: {format_bytes(os.path.getsize(tmp_out))}")
             return tmp_out, True
@@ -517,6 +619,26 @@ class UploadWorker(QThread):
         return path, False
 
     def _stream_upload(self, upload_path: str, filename: str) -> tuple[int, dict, float]:
+        request_id = new_session_id("upload_http")
+        started = time.perf_counter()
+        fields = {"upload_id": self._diag_id, "request_id": request_id,
+                  "file_index": self._diag_file_index, "host": self.host, "port": self.port,
+                  "endpoint": "/api/upload", "via_usb": self.via_usb, "target": self.target}
+        diag("upload.http.start", **fields)
+        try:
+            result = self._stream_upload_impl(upload_path, filename)
+        except Exception as exc:
+            diag_exception("upload.http.error", exc,
+                           elapsed_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
+            raise
+        status, data, bps = result
+        response_ok = bool(data.get("ok")) if isinstance(data, dict) else False
+        diag("upload.http.complete", level="INFO" if status == 200 and response_ok else "WARNING",
+             status=status, response_ok=response_ok, bytes_per_s=round(bps),
+             elapsed_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
+        return result
+
+    def _stream_upload_impl(self, upload_path: str, filename: str) -> tuple[int, dict, float]:
         params = {"filename": filename, "target": self.target}
         if self.album:
             params["album"] = self.album
@@ -551,6 +673,8 @@ class UploadWorker(QThread):
                     conn.send(data)
                 except OSError as e:
                     send_err = e
+                    diag_exception("upload.http.send.error", e, upload_id=self._diag_id,
+                                   file_index=self._diag_file_index, bytes_sent=sent, bytes_expected=file_size)
                     break
                 sent += len(data)
                 if file_size > 0:
@@ -572,7 +696,9 @@ class UploadWorker(QThread):
                     parsed = {"ok": False, "error": raw[:300] or str(send_err)}
                 elapsed = max(time.perf_counter() - t0, 0.001)
                 return status, parsed, (sent / elapsed)
-            except Exception:
+            except Exception as exc:
+                diag_exception("upload.http.error_response.error", exc, upload_id=self._diag_id,
+                               file_index=self._diag_file_index, bytes_sent=sent)
                 conn.close()
                 raise send_err
 
@@ -588,18 +714,36 @@ class UploadWorker(QThread):
         return status, parsed, (file_size / elapsed)
 
     def run(self):
+        started = time.perf_counter()
+        diag("upload.batch.start", upload_id=self._diag_id, file_count=len(self.file_paths),
+             host=self.host, port=self.port, via_usb=self.via_usb, target=self.target,
+             auto_convert_video=self.auto_convert_video)
+        try:
+            self._run_upload()
+        except Exception as exc:
+            diag_exception("upload.batch.unhandled", exc, upload_id=self._diag_id, file_index=self._diag_file_index)
+            raise
+        finally:
+            diag("upload.batch.end", upload_id=self._diag_id,
+                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
+
+    def _run_upload(self):
         ok_count = 0
         fail_count = 0
         total_files = len(self.file_paths)
         mode_tag = "USB" if self.via_usb else "Wi-Fi"
 
         for idx, orig_path in enumerate(self.file_paths, start=1):
+            self._diag_file_index = idx
             if not os.path.isfile(orig_path):
+                diag("upload.file.missing", level="WARNING", upload_id=self._diag_id, file_index=idx)
                 continue
 
             upload_path, is_temp = self._maybe_convert_video(orig_path)
             filename = Path(orig_path).stem + ".mp4" if is_temp else Path(upload_path).name
             file_size = os.path.getsize(upload_path)
+            diag("upload.file.start", upload_id=self._diag_id, file_index=idx, bytes_expected=file_size,
+                 extension=Path(upload_path).suffix.lower(), converted=is_temp)
             self.log_signal.emit(
                 f"[{idx}/{total_files}] [{mode_tag}] Đang gửi {filename} ({format_bytes(file_size)})..."
             )
@@ -608,7 +752,8 @@ class UploadWorker(QThread):
             try:
                 try:
                     status, data, bps = self._stream_upload(upload_path, filename)
-                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.RemoteDisconnected):
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.RemoteDisconnected) as exc:
+                    diag_exception("upload.file.retry", exc, upload_id=self._diag_id, file_index=idx, attempt=2)
                     self.log_signal.emit("  -> Kết nối USB bị ngắt giữa chừng, đang tự động thử gửi lại...")
                     self.progress_signal.emit(0)
                     time.sleep(0.6)
@@ -616,6 +761,8 @@ class UploadWorker(QThread):
                 speed_str = f"{bps / (1024 * 1024):.1f} MB/s"
                 if status == 200 and data.get("ok"):
                     ok_count += 1
+                    diag("upload.file.complete", upload_id=self._diag_id, file_index=idx, status=status,
+                         bytes_sent=file_size, saved_to=data.get("savedTo"), converted=is_temp)
                     if data.get("savedTo") == "photos":
                         alb = data.get("album") or "Gần đây (Recents)"
                         self.log_signal.emit(
@@ -625,10 +772,13 @@ class UploadWorker(QThread):
                         self.log_signal.emit(f"  -> XONG ({speed_str}): Đã lưu vào Tệp ({data.get('path', '')})")
                 else:
                     fail_count += 1
+                    diag("upload.file.rejected", level="WARNING", upload_id=self._diag_id, file_index=idx,
+                         status=status, response_ok=bool(data.get("ok")))
                     err_vi = translate_error_vi(data.get("error", "Unknown error"), status_code=status)
                     self.last_error_vi = err_vi
                     self.log_signal.emit(f"  -> LỖI ({status}): {err_vi}")
             except Exception as e:
+                diag_exception("upload.file.error", e, upload_id=self._diag_id, file_index=idx)
                 fail_count += 1
                 err_vi = translate_error_vi(e)
                 self.last_error_vi = err_vi
@@ -637,10 +787,12 @@ class UploadWorker(QThread):
                 if is_temp and os.path.exists(upload_path):
                     try:
                         os.remove(upload_path)
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        diag_exception("upload.temp_cleanup.error", exc, upload_id=self._diag_id, file_index=idx)
 
         self.progress_signal.emit(100 if ok_count > 0 else 0)
+        diag("upload.batch.complete", upload_id=self._diag_id, successful=ok_count, failed=fail_count,
+             requested=total_files, skipped=total_files - ok_count - fail_count)
         self.done_signal.emit(ok_count, fail_count)
 
 
@@ -665,7 +817,8 @@ def usbmux_query_device_info(dev_id: int, timeout: float = 1.2) -> dict:
     out = {"name": "", "model": "", "ios_version": ""}
     try:
         s = usbmux_connect_device(dev_id, 62078, timeout=timeout)
-    except Exception:
+    except Exception as exc:
+        diag_exception("usbmux.device_info.connect.error", exc, device_id=dev_id, remote_port=62078)
         return out
     try:
         s.settimeout(timeout)
@@ -676,15 +829,19 @@ def usbmux_query_device_info(dev_id: int, timeout: float = 1.2) -> dict:
             while len(hdr) < 4:
                 c = s.recv(4 - len(hdr))
                 if not c:
+                    diag("usbmux.device_info.eof", level="WARNING", device_id=dev_id, phase="header")
                     return out
                 hdr += c
             n = struct.unpack(">I", hdr)[0]
             if n <= 0 or n > 1_048_576:
+                diag("usbmux.device_info.invalid_length", level="WARNING", device_id=dev_id, response_length=n)
                 return out
             body = b""
             while len(body) < n:
                 c = s.recv(n - len(body))
                 if not c:
+                    diag("usbmux.device_info.eof", level="WARNING", device_id=dev_id, phase="body",
+                         bytes_received=len(body), bytes_expected=n)
                     return out
                 body += c
             val = plistlib.loads(body).get("Value", "")
@@ -692,8 +849,8 @@ def usbmux_query_device_info(dev_id: int, timeout: float = 1.2) -> dict:
                 out[out_key] = val.strip()
         if out["model"] in _IPHONE_MODEL_MAP:
             out["model"] = _IPHONE_MODEL_MAP[out["model"]]
-    except Exception:
-        pass
+    except Exception as exc:
+        diag_exception("usbmux.device_info.error", exc, device_id=dev_id)
     finally:
         try:
             s.close()
@@ -707,6 +864,8 @@ def wifi_query_device_info(ip: str, media_port: int, timeout: float = 0.8) -> di
     out = {"name": "", "model": "", "ios_version": ""}
     try:
         r = requests.get(f"http://{ip}:{media_port}/api/ping", timeout=timeout)
+        diag("scan.wifi.device_info.response", level="DEBUG" if r.status_code == 200 else "WARNING",
+             host=ip, port=media_port, endpoint="/api/ping", status=r.status_code)
         if r.status_code == 200:
             data = r.json()
             if isinstance(data, dict) and data.get("ok"):
@@ -716,8 +875,8 @@ def wifi_query_device_info(ip: str, media_port: int, timeout: float = 0.8) -> di
                 out["name"] = name
                 out["model"] = _IPHONE_MODEL_MAP.get(raw_model, raw_model)
                 out["ios_version"] = ios_ver
-    except Exception:
-        pass
+    except Exception as exc:
+        diag_exception("scan.wifi.device_info.error", exc, host=ip, port=media_port, endpoint="/api/ping")
     return out
 
 
@@ -730,24 +889,39 @@ class ScanDevicesWorker(QThread):
         self.vnc_port = vnc_port
         self.media_port = media_port
         self.mode = mode  # "usb", "wifi", or "all"
+        self._diag_id = new_session_id("scan")
 
     def _get_local_prefix(self) -> str:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.connect(("8.8.8.8", 80))
             local_ip = s.getsockname()[0]
-        except Exception:
+        except Exception as exc:
+            diag_exception("scan.local_prefix.fallback", exc, scan_id=self._diag_id)
             local_ip = "192.168.1.1"
         finally:
             s.close()
         return ".".join(local_ip.split(".")[:3])
 
     def run(self):
+        started = time.perf_counter()
+        diag("scan.start", scan_id=self._diag_id, mode=self.mode, vnc_port=self.vnc_port, media_port=self.media_port)
+        try:
+            self._run_scan()
+        except Exception as exc:
+            diag_exception("scan.unhandled", exc, scan_id=self._diag_id, mode=self.mode)
+            raise
+        finally:
+            diag("scan.end", scan_id=self._diag_id, mode=self.mode,
+                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
+
+    def _run_scan(self):
         devices = []
 
         # 1. USB devices via usbmuxd
         if self.mode in ("usb", "all"):
             usb_devs = usbmux_list_usb_devices()
+            diag("scan.usb.enumerated", scan_id=self._diag_id, device_count=len(usb_devs))
             for u in usb_devs:
                 dev_id = u["device_id"]
                 udid = u["udid"]
@@ -762,8 +936,11 @@ class ScanDevicesWorker(QThread):
                             has_vnc = True
                         else:
                             has_media = True
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        diag_exception("scan.usb.probe.error", exc, scan_id=self._diag_id, device_id=dev_id,
+                                       device_tag=device_tag(udid), remote_port=port, service=flag)
+                diag("scan.usb.device", scan_id=self._diag_id, device_id=dev_id, device_tag=device_tag(udid),
+                     vnc_available=has_vnc, media_available=has_media)
                 if has_vnc or has_media:
                     info = usbmux_query_device_info(dev_id)
                     dev_name = info.get("name", "")
@@ -813,8 +990,8 @@ class ScanDevicesWorker(QThread):
                         oct4 = int(m.group(2))
                         if 1 <= oct4 <= 254 and ip_s not in ips:
                             ips.append(ip_s)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    diag_exception("scan.arp.error", exc, scan_id=self._diag_id)
                 return ips
 
             def probe(args):
@@ -829,6 +1006,7 @@ class ScanDevicesWorker(QThread):
                 return None
 
             arp_list = _arp_ips(prefix)
+            diag("scan.wifi.start", scan_id=self._diag_id, prefix=prefix, arp_host_count=len(arp_list))
             arp_set = set(arp_list)
             by_ip: dict[str, dict] = {}
 
@@ -902,6 +1080,9 @@ class ScanDevicesWorker(QThread):
                     }
                 )
 
+        diag("scan.complete", scan_id=self._diag_id, mode=self.mode, device_count=len(devices),
+             usb_count=sum(d.get("mode") == "usb" for d in devices),
+             wifi_count=sum(d.get("mode") == "wifi" for d in devices))
         self.found_signal.emit(devices)
 
 
@@ -914,12 +1095,25 @@ class DownloadWorker(QThread):
         super().__init__()
         self.url = url
         self.dest_path = dest_path
+        self._diag_id = new_session_id("download")
 
     def run(self):
+        started = time.perf_counter()
+        got = 0
+        total = 0
+        fields = {"download_id": self._diag_id}
+        try:
+            parsed_url = urllib.parse.urlsplit(self.url)
+            fields.update(host=parsed_url.hostname, port=parsed_url.port)
+        except (TypeError, ValueError):
+            pass  # Diagnostics must not change how requests reports an invalid URL.
+        diag("download.start", **fields)
         try:
             self.log_signal.emit(f"Đang tải về: {self.dest_path}...")
             t0 = time.perf_counter()
             with requests.get(self.url, stream=True, timeout=(10, 600)) as r:
+                diag("download.http.response", level="INFO" if r.status_code < 400 else "WARNING",
+                     status=r.status_code, **fields)
                 r.raise_for_status()
                 total = int(r.headers.get("Content-Length", "0"))
                 got = 0
@@ -932,9 +1126,13 @@ class DownloadWorker(QThread):
                                 self.progress_signal.emit(int(got * 100 / total))
             elapsed = max(time.perf_counter() - t0, 0.001)
             speed = got / elapsed / (1024 * 1024)
+            diag("download.complete", bytes_received=got, bytes_expected=total, bytes_per_s=round(got / elapsed),
+                 elapsed_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
             self.progress_signal.emit(100)
             self.done_signal.emit(True, f"{self.dest_path} ({speed:.1f} MB/s)")
         except Exception as e:
+            diag_exception("download.error", e, bytes_received=got, bytes_expected=total,
+                           elapsed_ms=round((time.perf_counter() - started) * 1000, 1), **fields)
             self.done_signal.emit(False, translate_error_vi(e))
 
 
